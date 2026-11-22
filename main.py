@@ -1,12 +1,28 @@
-from dotenv import load_dotenv
+from contextlib import asynccontextmanager
 
-load_dotenv()
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
-from agent import graph
+from app.api.agent_api import router as agent_router
+from app.api.ui_api import router as ui_router
+from app.services.service import initialize
 
-result = graph.invoke(
-    {"question": "What is LangChain? Explain it in one short paragraph."}
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await initialize()
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
-print(result["answer"])
-print(result["question"])
+app.include_router(agent_router)
+app.include_router(ui_router)

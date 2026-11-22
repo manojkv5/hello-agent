@@ -1,0 +1,129 @@
+.approvals-page {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5rem;
+  min-width: 0;
+  min-height: 0;
+  padding: 1.25rem 1rem 1.5rem;
+  box-sizing: border-box;
+  text-align: left;
+  overflow: auto;
+}
+
+.approvals-header h1 {
+  margin: 0 0 0.35rem;
+  font-size: 1.75rem;
+}
+
+.approvals-header p,
+.approvals-empty,
+.approvals-error {
+  margin: 0;
+  color: var(--text);
+}
+
+.approvals-error {
+  color: #b45309;
+}
+
+.approvals-section h2 {
+  margin: 0 0 0.75rem;
+  font-size: 1.15rem;
+}
+
+.approvals-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg);
+}
+
+.approvals-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.95rem;
+}
+
+.approvals-table th,
+.approvals-table td {
+  padding: 0.7rem 0.85rem;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-h);
+  vertical-align: middle;
+}
+
+.approvals-table th {
+  font-size: 0.8rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text);
+  background: var(--social-bg);
+}
+
+.approvals-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.status-pill {
+  display: inline-block;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.status-pill.pending {
+  background: var(--accent-bg);
+  color: var(--text-h);
+}
+
+.status-pill.approved {
+  background: rgba(22, 163, 74, 0.12);
+  color: #15803d;
+}
+
+.status-pill.rejected {
+  background: rgba(220, 38, 38, 0.12);
+  color: #b91c1c;
+}
+
+.approval-actions {
+  display: flex;
+  gap: 0.35rem;
+}
+
+.approval-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.approval-icon {
+  width: 1.35rem;
+  height: 1.35rem;
+}
+
+.approval-action.approve {
+  color: #16a34a;
+}
+
+.approval-action.reject {
+  color: #dc2626;
+}
+
+.approval-action:hover {
+  opacity: 0.8;
+}
+
+@media (max-width: 768px) {
+  .approvals-header h1 {
+    font-size: 1.4rem;
+  }
+}

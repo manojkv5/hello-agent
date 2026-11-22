@@ -1,0 +1,167 @@
+import sys
+from pathlib import Path
+
+from dotenv import load_dotenv
+from langchain_core.messages import SystemMessage
+from langchain_mcp_adapters.client import MultiServerMCPClient
+from langchain_openai import ChatOpenAI
+from langgraph.graph import START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode, tools_condition
+from langgraph_checkpoint_aws import DynamoDBSaver
+
+from app.tools.math_tools import add, multiply
+from app.tools.rag_tools import search_knowledge_base
+
+load_dotenv()
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+MATH_SERVER_PATH = PROJECT_ROOT / "mcp_server" / "math_server.py"
+
+_llm = ChatOpenAI(model="gpt-4.1-mini")
+_LOCAL_TOOLS = [multiply, add]
+_checkpointer = DynamoDBSaver(
+    table_name="hello-agent-checkpoints",
+    region_name="us-east-1",
+)
+_graph = None
+_TOOL_HINT = SystemMessage(
+    content=(
+        "You have tools add, multiply, subtract, divide, and search_knowledge_base. "
+        "Use add and multiply for arithmetic. "
+        "Use the MCP subtract tool for subtraction. "
+        "Use the MCP divide tool for division. "
+        "Do not compute subtract or divide yourself and do not use multiply to "
+        "approximate division. "
+        "Use search_knowledge_base when the user asks about ingested documents, "
+        "policies, NJ home closing costs, or other knowledge base facts. "
+        "Do not invent document facts when retrieval is needed. "
+        "Base document-related answers only on retrieved passages. "
+        "If the retrieved content does not contain the answer, say that the "
+        "available documents do not provide enough information."
+    )
+)
+
+
+class AgentNotInitialized(RuntimeError):
+    """Raised when ask() or get_messages() is called before initialize()."""
+
+
+# TRACE ONLY: helpers below print LLM/tool activity; they are not part of the agent.
+def _tool_call_name(call) -> str:
+    if isinstance(call, dict):
+        return str(call.get("name", "unknown"))
+    return str(getattr(call, "name", "unknown"))
+
+
+def _tool_call_args(call) -> dict:
+    if isinstance(call, dict):
+        return call.get("args") or {}
+    return getattr(call, "args", None) or {}
+
+
+def _print_trace(messages: list) -> None:
+    """TRACE ONLY: print LLM requests and tool executions for this turn."""
+    llm_calls = 0
+    tool_calls = 0
+    print("\n--- agent trace ---")
+    for message in messages:
+        kind = getattr(message, "type", "")
+        if kind == "ai":
+            llm_calls += 1
+            requested = getattr(message, "tool_calls", None) or []
+            if requested:
+                details = ", ".join(
+                    f"{_tool_call_name(call)}({_tool_call_args(call)})"
+                    for call in requested
+                )
+                print(f"LLM call #{llm_calls} requested {len(requested)} tool(s): {details}")
+            else:
+                print(f"LLM call #{llm_calls} final answer (no tools)")
+        elif kind == "tool":
+            tool_calls += 1
+            name = getattr(message, "name", "unknown")
+            print(f"Tool call #{tool_calls} {name} -> {message.content}")
+    print(f"Summary: {llm_calls} LLM call(s), {tool_calls} tool call(s)\n")
+
+
+def _require_graph():
+    if _graph is None:
+        raise AgentNotInitialized(
+            "The agent has not been initialized. Call initialize() before asking questions."
+        )
+    return _graph
+
+
+def _build_graph(tools: list):
+    llm_with_tools = _llm.bind_tools(tools)
+
+    async def chatbot(state: MessagesState) -> dict:
+        """One graph step: send the message history to OpenAI and append the reply."""
+        response = await llm_with_tools.ainvoke(
+            [_TOOL_HINT, *state["messages"]]
+        )
+        return {"messages": [response]}
+
+    graph_builder = StateGraph(MessagesState)
+    graph_builder.add_node("chatbot", chatbot)
+    graph_builder.add_node("tools", ToolNode(tools))
+    graph_builder.add_edge(START, "chatbot")
+    graph_builder.add_conditional_edges("chatbot", tools_condition)
+    graph_builder.add_edge("tools", "chatbot")
+    return graph_builder.compile(checkpointer=_checkpointer)
+
+
+async def _load_mcp_math_tools() -> list:
+    client = MultiServerMCPClient(
+        {
+            "math": {
+                "transport": "stdio",
+                "command": sys.executable,
+                "args": [str(MATH_SERVER_PATH)],
+                "cwd": str(PROJECT_ROOT),
+            }
+        }
+    )
+    return await client.get_tools()
+
+
+async def initialize() -> None:
+    """Load local and MCP tools, then compile the LangGraph agent."""
+    global _graph
+    mcp_tools = await _load_mcp_math_tools()
+    all_tools = [*_LOCAL_TOOLS, *mcp_tools, search_knowledge_base]
+    print(  # TRACE ONLY
+        "Bound tools:",
+        [getattr(tool, "name", tool) for tool in all_tools],
+    )
+    _graph = _build_graph(all_tools)
+
+
+async def ask(question: str, thread_id: str) -> str:
+    graph = _require_graph()
+    config = {"configurable": {"thread_id": thread_id}}
+    # TRACE ONLY: count prior messages so we print this turn, not the whole thread.
+    snapshot = graph.get_state(config)
+    prior_count = (
+        len(snapshot.values.get("messages", [])) if snapshot.values else 0
+    )
+
+    result = await graph.ainvoke(
+        {"messages": [{"role": "user", "content": question}]},
+        config,
+    )
+    _print_trace(result["messages"][prior_count:])  # TRACE ONLY
+    return result["messages"][-1].content
+
+
+def get_messages(thread_id: str) -> list:
+    graph = _require_graph()
+    snapshot = graph.get_state({"configurable": {"thread_id": thread_id}})
+    if not snapshot.values:
+        return []
+    return snapshot.values.get("messages", [])
+
+
+def delete_thread(thread_id: str) -> None:
+    """Delete LangGraph checkpoints for a thread via DynamoDBSaver.delete_thread."""
+    _checkpointer.delete_thread(thread_id)

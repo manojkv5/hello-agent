@@ -2,3 +2,9 @@
 .venv/
 __pycache__/
 *.pyc
+.cache/
+.huggingface/
+huggingface/
+sentence-transformers/
+*.pt
+*.bin

@@ -1,0 +1,73 @@
+.home-page {
+  min-height: 100svh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 2rem 1.25rem;
+  box-sizing: border-box;
+  text-align: center;
+}
+
+.home-header h1 {
+  margin: 0 0 0.5rem;
+  font-size: 2.1rem;
+}
+
+.home-header p {
+  margin: 0 0 1.75rem;
+  color: var(--text);
+  max-width: 32rem;
+}
+
+.home-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 16rem));
+  gap: 1rem;
+  width: min(54rem, 100%);
+}
+
+.home-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 1.35rem 1.1rem;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg);
+  color: var(--text-h);
+  text-decoration: none;
+  box-shadow: var(--shadow);
+}
+
+.home-card:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-bg);
+}
+
+.home-card-icon {
+  width: 2.25rem;
+  height: 2.25rem;
+  color: #2563eb;
+}
+
+.home-card-title {
+  font-size: 1.15rem;
+  font-weight: 600;
+}
+
+.home-card-copy {
+  color: var(--text);
+  font-size: 0.95rem;
+}
+
+@media (max-width: 768px) {
+  .home-header h1 {
+    font-size: 1.6rem;
+  }
+
+  .home-cards {
+    grid-template-columns: 1fr;
+  }
+}
