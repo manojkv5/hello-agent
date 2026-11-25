@@ -33,6 +33,13 @@ def _conversations(*thread_ids):
 
 
 class SafeChatHistoryDeletionTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch(
+            "app.services.ui.conversation_deletion_service.conversation_transcript.delete_transcript"
+        )
+        self.mock_delete_transcript = patcher.start()
+        self.addCleanup(patcher.stop)
+
     @patch("app.services.ui.conversation_deletion_service.is_protected_thread", return_value=False)
     @patch("app.services.ui.conversation_deletion_service.conversation_registry")
     def test_completed_chat_thread_is_deleted(self, mock_registry, _protected):
@@ -43,6 +50,9 @@ class SafeChatHistoryDeletionTests(unittest.TestCase):
         delete_owned_conversation("chat-done")
 
         mock_registry.chat_agent.delete_thread.assert_called_once_with("chat-done")
+        mock_registry.rag_agent.delete_thread.assert_called_once_with("chat-done")
+        mock_registry.purchase_order_agent.delete_thread.assert_called_once_with("chat-done")
+        self.mock_delete_transcript.assert_called_once_with("chat-done")
         mock_registry.conversations_table.delete_item.assert_called_once_with(
             Key={"PK": f"USER#{USER_ID}", "SK": "CONV#chat-done"}
         )
@@ -57,6 +67,9 @@ class SafeChatHistoryDeletionTests(unittest.TestCase):
         delete_owned_conversation("plain-chat")
 
         mock_registry.chat_agent.delete_thread.assert_called_once_with("plain-chat")
+        mock_registry.rag_agent.delete_thread.assert_called_once_with("plain-chat")
+        mock_registry.purchase_order_agent.delete_thread.assert_called_once_with("plain-chat")
+        self.mock_delete_transcript.assert_called_once_with("plain-chat")
 
     @patch(
         "app.services.ui.conversation_deletion_service.get_approval_status",
@@ -70,6 +83,9 @@ class SafeChatHistoryDeletionTests(unittest.TestCase):
             delete_owned_conversation("pending-thread")
 
         mock_registry.chat_agent.delete_thread.assert_not_called()
+        mock_registry.rag_agent.delete_thread.assert_not_called()
+        mock_registry.purchase_order_agent.delete_thread.assert_not_called()
+        self.mock_delete_transcript.assert_not_called()
         mock_registry.conversations_table.delete_item.assert_not_called()
 
     @patch(
@@ -85,6 +101,11 @@ class SafeChatHistoryDeletionTests(unittest.TestCase):
         delete_owned_conversation("approved-thread")
 
         mock_registry.chat_agent.delete_thread.assert_called_once_with("approved-thread")
+        mock_registry.rag_agent.delete_thread.assert_called_once_with("approved-thread")
+        mock_registry.purchase_order_agent.delete_thread.assert_called_once_with(
+            "approved-thread"
+        )
+        self.mock_delete_transcript.assert_called_once_with("approved-thread")
 
     @patch(
         "app.services.ui.conversation_deletion_service.get_approval_status",
@@ -99,6 +120,11 @@ class SafeChatHistoryDeletionTests(unittest.TestCase):
         delete_owned_conversation("rejected-thread")
 
         mock_registry.chat_agent.delete_thread.assert_called_once_with("rejected-thread")
+        mock_registry.rag_agent.delete_thread.assert_called_once_with("rejected-thread")
+        mock_registry.purchase_order_agent.delete_thread.assert_called_once_with(
+            "rejected-thread"
+        )
+        self.mock_delete_transcript.assert_called_once_with("rejected-thread")
 
     @patch(
         "app.services.ui.conversation_deletion_service.is_protected_thread",
@@ -121,6 +147,9 @@ class SafeChatHistoryDeletionTests(unittest.TestCase):
 
         self.assertEqual(summary["deleted_thread_ids"], ["mine-only"])
         mock_registry.chat_agent.delete_thread.assert_called_once_with("mine-only")
+        mock_registry.rag_agent.delete_thread.assert_called_once_with("mine-only")
+        mock_registry.purchase_order_agent.delete_thread.assert_called_once_with("mine-only")
+        self.mock_delete_transcript.assert_called_once_with("mine-only")
         mock_registry.list_conversations.assert_called_once()
 
     @patch(
@@ -138,6 +167,9 @@ class SafeChatHistoryDeletionTests(unittest.TestCase):
         self.assertEqual(summary["protected_reason"], PROTECTED_REASON)
         self.assertEqual(summary["protected_thread_ids"], ["t-1", "t-2"])
         mock_registry.chat_agent.delete_thread.assert_not_called()
+        mock_registry.rag_agent.delete_thread.assert_not_called()
+        mock_registry.purchase_order_agent.delete_thread.assert_not_called()
+        self.mock_delete_transcript.assert_not_called()
         mock_registry.conversations_table.delete_item.assert_not_called()
 
     @patch(
@@ -161,6 +193,9 @@ class SafeChatHistoryDeletionTests(unittest.TestCase):
 
         self.assertEqual(summary["deleted_count"], 1)
         mock_registry.chat_agent.delete_thread.assert_called_once_with("eligible")
+        mock_registry.rag_agent.delete_thread.assert_called_once_with("eligible")
+        mock_registry.purchase_order_agent.delete_thread.assert_called_once_with("eligible")
+        self.mock_delete_transcript.assert_called_once_with("eligible")
         mock_registry.conversations_table.delete_item.assert_called_once()
 
     @patch("app.services.ui.conversation_deletion_service.conversation_registry")
@@ -180,6 +215,9 @@ class SafeChatHistoryDeletionTests(unittest.TestCase):
         self.assertEqual(summary["deleted_count"], 0)
         self.assertEqual(summary["protected_thread_ids"], ["race-thread"])
         mock_registry.chat_agent.delete_thread.assert_not_called()
+        mock_registry.rag_agent.delete_thread.assert_not_called()
+        mock_registry.purchase_order_agent.delete_thread.assert_not_called()
+        self.mock_delete_transcript.assert_not_called()
 
     @patch(
         "app.services.ui.conversation_deletion_service.list_approval_statuses",
@@ -216,6 +254,10 @@ class SafeChatHistoryDeletionTests(unittest.TestCase):
         self.assertNotIn(
             (("pending",),),
             [call.args for call in mock_registry.chat_agent.delete_thread.call_args_list],
+        )
+        self.assertNotIn(
+            (("pending",),),
+            [call.args for call in mock_registry.rag_agent.delete_thread.call_args_list],
         )
 
 
@@ -279,6 +321,13 @@ class ConversationDeletionApiTests(unittest.TestCase):
 
 
 class DeleteFailureTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch(
+            "app.services.ui.conversation_deletion_service.conversation_transcript.delete_transcript"
+        )
+        self.mock_delete_transcript = patcher.start()
+        self.addCleanup(patcher.stop)
+
     @patch("app.services.ui.conversation_deletion_service.is_protected_thread", return_value=False)
     @patch("app.services.ui.conversation_deletion_service.conversation_registry")
     def test_checkpointer_failure_does_not_remove_registry(self, mock_registry, _protected):
@@ -296,6 +345,9 @@ class DeleteFailureTests(unittest.TestCase):
         with self.assertRaises(ConversationNotFound):
             delete_owned_conversation("missing")
         mock_registry.chat_agent.delete_thread.assert_not_called()
+        mock_registry.rag_agent.delete_thread.assert_not_called()
+        mock_registry.purchase_order_agent.delete_thread.assert_not_called()
+        self.mock_delete_transcript.assert_not_called()
 
 
 if __name__ == "__main__":

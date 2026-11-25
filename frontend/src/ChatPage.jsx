@@ -223,7 +223,11 @@ function ChatPage() {
       const data = await response.json()
       setMessages((current) => [
         ...current,
-        { role: 'assistant', text: data.answer },
+        {
+          role: 'assistant',
+          text: data.answer,
+          cache_hit: data.cache_hit === true,
+        },
       ])
       await loadConversations()
     } catch {
@@ -324,6 +328,9 @@ function ChatPage() {
                 {message.role === 'user' ? 'You' : 'Agent'}
               </span>
               <p>{message.text}</p>
+              {message.role === 'assistant' && message.cache_hit === true && (
+                <p className="cache-used">(Used cache)</p>
+              )}
             </div>
           ))}
           {loading && <p className="chat-thinking">Thinking...</p>}

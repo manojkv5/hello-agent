@@ -56,6 +56,7 @@ class ThreadClassificationTests(unittest.TestCase):
         self.assertEqual(classify_agent("abc-123"), "chat")
         self.assertEqual(classify_agent("po-agent:abc-123"), "purchase_order")
         self.assertEqual(classify_agent("po-approval:uuid"), "approval")
+        self.assertEqual(classify_agent("rag-agent:abc-123"), "rag")
         self.assertEqual(po_agent_thread_id("abc-123"), "po-agent:abc-123")
 
 

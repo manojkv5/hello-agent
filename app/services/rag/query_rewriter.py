@@ -1,10 +1,13 @@
 """Rewrite user questions into search-friendly queries using the project LLM."""
 
 import logging
+import time
 
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
+
+from app.observability.chat_metrics import elapsed_ms, record_llm_call
 
 load_dotenv()
 
@@ -55,13 +58,16 @@ def rewrite_query(question: str) -> str:
     original = (question or "").strip() if isinstance(question, str) else ""
     if not original:
         return original
+    started = time.perf_counter()
     try:
         response = _llm.invoke([_REWRITE_HINT, HumanMessage(content=original)])
+        record_llm_call(response, elapsed_ms(started))
         rewritten = _message_text(response).strip().strip("\"'`")
         rewritten = " ".join(rewritten.split())
         if not rewritten:
             return original
         return rewritten
     except Exception as exc:
+        record_llm_call(None, elapsed_ms(started))
         logger.warning("Query rewrite failed; using the original question: %s", exc)
         return original

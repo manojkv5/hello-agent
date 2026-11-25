@@ -3,7 +3,9 @@ from datetime import datetime, timezone
 import boto3
 from boto3.dynamodb.conditions import Key
 from app import identity
-from app.agents import chat_agent, purchase_order_agent, supervisor_agent
+from app.agents import chat_agent, purchase_order_agent, rag_agent, supervisor_agent
+from app.memory.memory_service import apply_explicit_memory
+from app.persistence.conversation_transcript import append_turn, list_visible_messages
 from app.workflows import approval_workflow
 
 TITLE_MAX_LENGTH = 60
@@ -103,6 +105,7 @@ def _message_to_chat_item(message) -> dict:
 
 async def initialize() -> None:
     await chat_agent.initialize()
+    await rag_agent.initialize()
     await purchase_order_agent.initialize()
     await supervisor_agent.initialize()
     await approval_workflow.initialize()
@@ -111,6 +114,10 @@ async def initialize() -> None:
 async def ask_agent(question: str, thread_id: str, user: dict) -> str:
     with identity.use_user(user):
         _save_conversation_metadata(question, thread_id)
+        memory_reply = apply_explicit_memory(question)
+        if memory_reply:
+            append_turn(thread_id, question, memory_reply, source="memory")
+            return {"answer": memory_reply, "cache_hit": False}
         return await supervisor_agent.ask(question, thread_id)
 
 
@@ -140,6 +147,9 @@ def get_conversation_messages(thread_id: str) -> list[dict]:
     if _get_conversation_item(thread_id) is None:
         raise ConversationNotFound(thread_id)
 
+    transcript = list_visible_messages(thread_id)
+    if transcript:
+        return transcript
     messages = chat_agent.get_messages(thread_id)
     return [_message_to_chat_item(message) for message in messages]
 

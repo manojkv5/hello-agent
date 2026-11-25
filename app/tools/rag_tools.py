@@ -2,14 +2,17 @@
 
 import json
 import logging
+import time
 
 from langchain.tools import tool
 
+from app.observability.chat_metrics import elapsed_ms, log_metric, record_llm_context
 from app.services.rag.embedding_service import EmbeddingError
 from app.services.rag.multi_query_generator import generate_alternative_queries
 from app.services.rag.multi_query_search import search_multi_query
 from app.services.rag.query_rewriter import rewrite_query
 from app.services.rag.rag_repository import RagRepositoryError
+from app.services.rag.retrieval_pack import clear_pack, take_pack
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +27,7 @@ def _search(query: str) -> dict:
             "chunks": [],
             "chunk_count": 0,
         }
+    rewrite_started = time.perf_counter()
     rewritten = rewrite_query(question)
     search_query = rewritten or question
     alternatives = generate_alternative_queries(question, search_query)
@@ -35,8 +39,16 @@ def _search(query: str) -> dict:
             continue
         seen.add(text.casefold())
         search_queries.append(text)
+    log_metric(
+        "query_rewrite",
+        log=logger,
+        search_queries=len(search_queries),
+        latency_ms=elapsed_ms(rewrite_started),
+    )
     try:
-        chunks = search_multi_query(search_queries)
+        clear_pack()
+        chunks = search_multi_query(search_queries, rerank_query=question)
+        pack = take_pack()
     except EmbeddingError as exc:
         logger.error("Knowledge base embedding failed: %s", exc)
         return {
@@ -78,11 +90,18 @@ def _search(query: str) -> dict:
             }
             for item in chunks
         ],
+        "rrf_candidates": pack.get("rrf_candidates") or [],
+        "cross_encoder_ranked": pack.get("cross_encoder_ranked") or [],
     }
     if not chunks:
         payload["message"] = (
             "The knowledge base is empty. No matching passages were found."
         )
+    record_llm_context(
+        rewritten_query=search_query,
+        search_queries=search_queries,
+        chunks=payload["chunks"],
+    )
     return payload
 
 

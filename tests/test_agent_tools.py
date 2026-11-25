@@ -9,18 +9,16 @@ from app.tools.rag_tools import search_knowledge_base
 
 
 class AgentToolIntegrationTests(unittest.TestCase):
-    def test_search_knowledge_base_is_imported_for_the_graph(self):
+    def test_search_knowledge_base_exists_for_rag_agent(self):
         self.assertEqual(search_knowledge_base.name, "search_knowledge_base")
-        self.assertIn("search_knowledge_base", chat_agent._TOOL_HINT.content)
-        self.assertIn("knowledge base", chat_agent._TOOL_HINT.content.lower())
 
-    def test_hint_covers_math_and_retrieval(self):
+    def test_chat_hint_covers_math_not_retrieval(self):
         hint = chat_agent._TOOL_HINT.content
         self.assertIn("add", hint)
         self.assertIn("multiply", hint)
         self.assertIn("subtract", hint)
         self.assertIn("divide", hint)
-        self.assertIn("Do not invent document facts", hint)
+        self.assertNotIn("search_knowledge_base", hint)
 
 
 if __name__ == "__main__":

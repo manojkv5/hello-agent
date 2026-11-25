@@ -3,7 +3,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from app.agents import chat_agent, purchase_order_agent
+from app.agents import chat_agent, purchase_order_agent, rag_agent
 from app.workflows import approval_workflow
 
 HISTORY_LIMIT = 50
@@ -99,6 +99,8 @@ def _graph_for_agent(agent_type: str):
         return purchase_order_agent._require_graph()
     if agent_type == "approval":
         return approval_workflow._require_graph()
+    if agent_type == "rag":
+        return rag_agent._require_graph()
     return chat_agent._require_graph()
 
 

@@ -1,12 +1,26 @@
 """Hybrid retrieval: vector search + keyword search fused with RRF."""
 
+import logging
+import time
+
+from app.observability.chat_metrics import elapsed_ms, record_hybrid
 from app.services.rag.keyword_search import search_keyword_chunks
 from app.services.rag.rag_repository import MAX_TOP_K, RagRepositoryError
+from app.services.rag.reranker import is_enabled as is_reranker_enabled
+from app.services.rag.reranker import rerank_chunks
+from app.services.rag.retrieval_diagnostics import (
+    log_final_chunks,
+    log_rrf_candidates,
+    log_watch_chunk_outcome,
+)
 from app.services.rag.vector_search import search_vector_chunks
 
+logger = logging.getLogger(__name__)
+
 RRF_K = 60
-DEFAULT_VECTOR_TOP_K = 10
-DEFAULT_KEYWORD_TOP_K = 10
+DEFAULT_VECTOR_TOP_K = 20
+DEFAULT_KEYWORD_TOP_K = 20
+DEFAULT_RRF_CANDIDATE_K = 20
 DEFAULT_FINAL_TOP_K = 5
 
 
@@ -91,6 +105,7 @@ def search_hybrid(
     keyword_top_k: int = DEFAULT_KEYWORD_TOP_K,
     final_top_k: int = DEFAULT_FINAL_TOP_K,
     rrf_k: int = RRF_K,
+    apply_rerank: bool | None = None,
 ) -> list[dict]:
     """Run vector and keyword retrieval, then return RRF-fused final_top_k chunks."""
     question = (query or "").strip() if isinstance(query, str) else ""
@@ -101,15 +116,63 @@ def search_hybrid(
         keyword_top_k, DEFAULT_KEYWORD_TOP_K, "keyword_top_k"
     )
     final_limit = _normalize_top_k(final_top_k, DEFAULT_FINAL_TOP_K, "final_top_k")
-
+    reranker_on = is_reranker_enabled()
+    should_rerank = reranker_on and apply_rerank is not False
+    candidate_limit = (
+        _normalize_top_k(
+            DEFAULT_RRF_CANDIDATE_K, DEFAULT_RRF_CANDIDATE_K, "rrf_candidate_k"
+        )
+        if should_rerank
+        else final_limit
+    )
+    vector_started = time.perf_counter()
     try:
         vector_hits = search_vector_chunks(question, top_k=vector_limit)
     except Exception:
         vector_hits = []
+    vector_ms = elapsed_ms(vector_started)
+    keyword_started = time.perf_counter()
     try:
         keyword_hits = search_keyword_chunks(question, top_k=keyword_limit)
     except Exception:
         keyword_hits = []
-
+    keyword_ms = elapsed_ms(keyword_started)
+    rrf_started = time.perf_counter()
     combined = combine_rrf(vector_hits, keyword_hits, rrf_k=rrf_k)
-    return combined[:final_limit]
+    candidates = combined[:candidate_limit]
+    record_hybrid(
+        vector_hits=len(vector_hits),
+        vector_ms=vector_ms,
+        keyword_hits=len(keyword_hits),
+        keyword_ms=keyword_ms,
+        rrf_candidates=len(candidates),
+        rrf_ms=elapsed_ms(rrf_started),
+    )
+    # Per-query hybrid used by multi-query fusion: skip here so fused RRF logs once.
+    if apply_rerank is False:
+        return candidates[:final_limit]
+    log_rrf_candidates(candidates)
+    if not should_rerank:
+        final = candidates[:final_limit]
+        log_final_chunks(final)
+        log_watch_chunk_outcome(
+            rrf_candidates=candidates,
+            final_chunks=final,
+            reranked=False,
+        )
+        return final
+    try:
+        return rerank_chunks(question, candidates, top_k=final_limit)
+    except Exception:
+        logger.exception(
+            "cross-encoder rerank failed; falling back to RRF ranking candidates=%s",
+            len(candidates),
+        )
+        final = candidates[:final_limit]
+        log_final_chunks(final)
+        log_watch_chunk_outcome(
+            rrf_candidates=candidates,
+            final_chunks=final,
+            reranked=False,
+        )
+        return final

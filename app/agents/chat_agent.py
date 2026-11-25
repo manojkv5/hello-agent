@@ -1,18 +1,29 @@
+import json
+import logging
 import sys
+import time
 from pathlib import Path
 
 from dotenv import load_dotenv
 from langchain_core.messages import SystemMessage
+from langchain_core.runnables import RunnableConfig
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_openai import ChatOpenAI
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph_checkpoint_aws import DynamoDBSaver
 
+from app.memory.memory_retriever import CHAT_CATEGORIES, prompt_prefix
+from app.observability.chat_metrics import elapsed_ms, record_llm_call
+from app.persistence.conversation_transcript import (
+    append_turn,
+    prior_visible_langchain_messages,
+)
 from app.tools.math_tools import add, multiply
-from app.tools.rag_tools import search_knowledge_base
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 MATH_SERVER_PATH = PROJECT_ROOT / "mcp_server" / "math_server.py"
@@ -26,18 +37,14 @@ _checkpointer = DynamoDBSaver(
 _graph = None
 _TOOL_HINT = SystemMessage(
     content=(
-        "You have tools add, multiply, subtract, divide, and search_knowledge_base. "
+        "You have tools add, multiply, subtract, and divide. "
         "Use add and multiply for arithmetic. "
         "Use the MCP subtract tool for subtraction. "
         "Use the MCP divide tool for division. "
         "Do not compute subtract or divide yourself and do not use multiply to "
         "approximate division. "
-        "Use search_knowledge_base when the user asks about ingested documents, "
-        "policies, NJ home closing costs, or other knowledge base facts. "
-        "Do not invent document facts when retrieval is needed. "
-        "Base document-related answers only on retrieved passages. "
-        "If the retrieved content does not contain the answer, say that the "
-        "available documents do not provide enough information."
+        "Document and insurance questions are handled by a separate agent; "
+        "do not invent coverage limits or other policy values."
     )
 )
 
@@ -46,7 +53,6 @@ class AgentNotInitialized(RuntimeError):
     """Raised when ask() or get_messages() is called before initialize()."""
 
 
-# TRACE ONLY: helpers below print LLM/tool activity; they are not part of the agent.
 def _tool_call_name(call) -> str:
     if isinstance(call, dict):
         return str(call.get("name", "unknown"))
@@ -57,6 +63,14 @@ def _tool_call_args(call) -> dict:
     if isinstance(call, dict):
         return call.get("args") or {}
     return getattr(call, "args", None) or {}
+
+
+def _tool_result_preview(content) -> str:
+    text = str(content or "")
+    cleaned = " ".join(text.split())
+    if len(cleaned) > 120:
+        return cleaned[:119] + "…"
+    return cleaned
 
 
 def _print_trace(messages: list) -> None:
@@ -80,7 +94,7 @@ def _print_trace(messages: list) -> None:
         elif kind == "tool":
             tool_calls += 1
             name = getattr(message, "name", "unknown")
-            print(f"Tool call #{tool_calls} {name} -> {message.content}")
+            print(f"Tool call #{tool_calls} {name} -> {_tool_result_preview(message.content)}")
     print(f"Summary: {llm_calls} LLM call(s), {tool_calls} tool call(s)\n")
 
 
@@ -95,11 +109,17 @@ def _require_graph():
 def _build_graph(tools: list):
     llm_with_tools = _llm.bind_tools(tools)
 
-    async def chatbot(state: MessagesState) -> dict:
-        """One graph step: send the message history to OpenAI and append the reply."""
-        response = await llm_with_tools.ainvoke(
-            [_TOOL_HINT, *state["messages"]]
+    async def chatbot(state: MessagesState, config: RunnableConfig) -> dict:
+        started = time.perf_counter()
+        thread_id = config.get("configurable", {}).get("thread_id")
+        extra = prior_visible_langchain_messages(
+            thread_id,
+            state.get("messages") or [],
         )
+        response = await llm_with_tools.ainvoke(
+            [*prompt_prefix(_TOOL_HINT, CHAT_CATEGORIES), *extra, *state["messages"]]
+        )
+        record_llm_call(response, elapsed_ms(started), role="generation")
         return {"messages": [response]}
 
     graph_builder = StateGraph(MessagesState)
@@ -126,10 +146,10 @@ async def _load_mcp_math_tools() -> list:
 
 
 async def initialize() -> None:
-    """Load local and MCP tools, then compile the LangGraph agent."""
+    """Load local and MCP tools, then compile the LangGraph chat agent."""
     global _graph
     mcp_tools = await _load_mcp_math_tools()
-    all_tools = [*_LOCAL_TOOLS, *mcp_tools, search_knowledge_base]
+    all_tools = [*_LOCAL_TOOLS, *mcp_tools]
     print(  # TRACE ONLY
         "Bound tools:",
         [getattr(tool, "name", tool) for tool in all_tools],
@@ -137,21 +157,49 @@ async def initialize() -> None:
     _graph = _build_graph(all_tools)
 
 
-async def ask(question: str, thread_id: str) -> str:
+def _message_text(message) -> str:
+    content = getattr(message, "content", "")
+    if isinstance(content, list):
+        return "".join(
+            part.get("text", "") if isinstance(part, dict) else str(part)
+            for part in content
+        )
+    return str(content or "").strip()
+
+
+def append_visible_turn(thread_id: str, question: str, answer: str) -> None:
+    """Append a user/assistant pair for UI history (used by RAG cache/answer turns)."""
+    if _graph is None or not question or not answer:
+        return
+    try:
+        _graph.update_state(
+            {"configurable": {"thread_id": thread_id}},
+            {
+                "messages": [
+                    {"role": "user", "content": question},
+                    {"role": "assistant", "content": answer},
+                ]
+            },
+        )
+    except Exception as exc:
+        print(f"chat visible-turn update skipped: {exc.__class__.__name__}")
+
+
+async def ask(question: str, thread_id: str) -> dict:
     graph = _require_graph()
     config = {"configurable": {"thread_id": thread_id}}
-    # TRACE ONLY: count prior messages so we print this turn, not the whole thread.
     snapshot = graph.get_state(config)
     prior_count = (
         len(snapshot.values.get("messages", [])) if snapshot.values else 0
     )
-
     result = await graph.ainvoke(
         {"messages": [{"role": "user", "content": question}]},
         config,
     )
     _print_trace(result["messages"][prior_count:])  # TRACE ONLY
-    return result["messages"][-1].content
+    answer = _message_text(result["messages"][-1])
+    append_turn(thread_id, question, answer, source="chat")
+    return {"answer": answer, "cache_hit": False}
 
 
 def get_messages(thread_id: str) -> list:
@@ -160,6 +208,29 @@ def get_messages(thread_id: str) -> list:
     if not snapshot.values:
         return []
     return snapshot.values.get("messages", [])
+
+
+def recent_visible_text(thread_id: str, limit: int = 4) -> list[str]:
+    lines = []
+    try:
+        messages = get_messages(thread_id)
+    except AgentNotInitialized:
+        return []
+    for message in reversed(messages or []):
+        kind = getattr(message, "type", "")
+        if kind not in {"human", "ai"}:
+            continue
+        if getattr(message, "tool_calls", None):
+            continue
+        text = _message_text(message)
+        if not text:
+            continue
+        role = "user" if kind == "human" else "assistant"
+        lines.append(f"{role}: {text[:240]}")
+        if len(lines) >= limit:
+            break
+    lines.reverse()
+    return lines
 
 
 def delete_thread(thread_id: str) -> None:

@@ -16,6 +16,9 @@ function agentLabel(agent) {
   if (agent === 'chat') {
     return 'Chat'
   }
+  if (agent === 'rag') {
+    return 'RAG'
+  }
   return agent || 'Unknown'
 }
 
@@ -203,6 +206,7 @@ function AdminThreadsPage() {
           <select value={agentFilter} onChange={(event) => setAgentFilter(event.target.value)}>
             <option value="">All agents</option>
             <option value="chat">Chat</option>
+            <option value="rag">RAG</option>
             <option value="purchase_order">Purchase Order</option>
             <option value="approval">Approval</option>
           </select>

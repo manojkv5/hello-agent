@@ -1,10 +1,13 @@
 """Generate alternative search queries from the original question and rewrite."""
 
 import logging
+import time
 
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
+
+from app.observability.chat_metrics import elapsed_ms, record_llm_call
 
 load_dotenv()
 
@@ -71,8 +74,10 @@ def generate_alternative_queries(
         f"Rewritten query: {rewritten or original}\n"
         "Write two alternative search queries."
     )
+    started = time.perf_counter()
     try:
         response = _llm.invoke([_MULTI_QUERY_HINT, HumanMessage(content=prompt)])
+        record_llm_call(response, elapsed_ms(started))
         lines = [
             _normalize(line.lstrip("0123456789.-) ").strip())
             for line in _message_text(response).splitlines()
@@ -85,6 +90,7 @@ def generate_alternative_queries(
         ]
         return alternatives[:2]
     except Exception as exc:
+        record_llm_call(None, elapsed_ms(started))
         logger.warning(
             "Multi-query generation failed; using the rewritten query alone: %s",
             exc,

@@ -4,12 +4,18 @@ import re
 
 from dotenv import load_dotenv
 from langchain_core.messages import SystemMessage
+from langchain_core.runnables import RunnableConfig
 from langchain_openai import ChatOpenAI
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph_checkpoint_aws import DynamoDBSaver
 
 from app import identity
+from app.memory.memory_retriever import PO_CATEGORIES, prompt_prefix
+from app.persistence.conversation_transcript import (
+    append_turn,
+    prior_visible_langchain_messages,
+)
 from app.tools.purchase_order_tools import (
     create_purchase_order_tool,
     get_purchase_order_details,
@@ -119,9 +125,14 @@ def _require_graph():
 def _build_graph(tools: list):
     llm_with_tools = _llm.bind_tools(tools)
 
-    async def chatbot(state: MessagesState) -> dict:
+    async def chatbot(state: MessagesState, config: RunnableConfig) -> dict:
+        thread_id = config.get("configurable", {}).get("thread_id")
+        extra = prior_visible_langchain_messages(
+            thread_id,
+            state.get("messages") or [],
+        )
         response = await llm_with_tools.ainvoke(
-            [_TOOL_HINT, *state["messages"]]
+            [*prompt_prefix(_TOOL_HINT, PO_CATEGORIES), *extra, *state["messages"]]
         )
         return {"messages": [response]}
 
@@ -155,7 +166,9 @@ async def ask(question: str, thread_id: str) -> str:
         )
     finally:
         identity.current_conversation_id.reset(token)
-    return result["messages"][-1].content
+    answer = result["messages"][-1].content
+    append_turn(original_conversation_id, question, str(answer or ""), source="purchase_order")
+    return answer
 
 
 def delete_thread(thread_id: str) -> None:

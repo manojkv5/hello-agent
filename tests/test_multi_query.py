@@ -75,6 +75,16 @@ class MultiQueryGeneratorTests(unittest.TestCase):
 
 
 class MultiQuerySearchTests(unittest.TestCase):
+    def setUp(self):
+        self._rerank_patch = patch(
+            "app.services.rag.multi_query_search.is_reranker_enabled",
+            return_value=False,
+        )
+        self._rerank_patch.start()
+
+    def tearDown(self):
+        self._rerank_patch.stop()
+
     def test_all_generated_queries_are_passed_to_hybrid_search(self):
         queries = ["q1", "q2", "q3"]
         with patch(
@@ -154,7 +164,10 @@ class MultiQueryToolTests(unittest.TestCase):
             payload = json.loads(
                 search_knowledge_base.invoke({"query": "original question"})
             )
-        mock_search.assert_called_once_with(["rewritten", "alt-1", "alt-2"])
+        mock_search.assert_called_once_with(
+            ["rewritten", "alt-1", "alt-2"],
+            rerank_query="original question",
+        )
         self.assertEqual(payload["search_queries"], ["rewritten", "alt-1", "alt-2"])
         self.assertEqual(payload["query"], "original question")
         self.assertEqual(payload["rewritten_query"], "rewritten")

@@ -17,6 +17,7 @@ CONVERSATIONS_TABLE = "hello-agent-conversations"
 CHECKPOINT_TABLE = "hello-agent-checkpoints"
 CHECKPOINT_PK_PREFIX = "CHECKPOINT_"
 PO_THREAD_PREFIX = "po-agent:"
+RAG_THREAD_PREFIX = "rag-agent:"
 APPROVAL_THREAD_PREFIX = "po-approval:"
 PENDING_NOT_STARTED = "Pending / Not Started"
 
@@ -53,6 +54,8 @@ def classify_agent(thread_id: str) -> str:
         return "approval"
     if thread_id.startswith(PO_THREAD_PREFIX):
         return "purchase_order"
+    if thread_id.startswith(RAG_THREAD_PREFIX):
+        return "rag"
     return "chat"
 
 

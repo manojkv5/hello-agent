@@ -20,6 +20,16 @@ def _hit(source, chunk_index, content="text"):
 
 
 class ReciprocalRankFusionTests(unittest.TestCase):
+    def setUp(self):
+        self._rerank_patch = patch(
+            "app.services.rag.hybrid_search.is_reranker_enabled",
+            return_value=False,
+        )
+        self._rerank_patch.start()
+
+    def tearDown(self):
+        self._rerank_patch.stop()
+
     def test_chunk_in_both_lists_gets_both_rank_contributions(self):
         vector = [_hit("doc.pdf", 1, "both"), _hit("doc.pdf", 2, "vector-only")]
         keyword = [_hit("doc.pdf", 3, "keyword-only"), _hit("doc.pdf", 1, "both")]

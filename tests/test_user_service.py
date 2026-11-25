@@ -167,8 +167,38 @@ class ChatUserApiTests(unittest.TestCase):
         )
         self.assertEqual(result["user_id"], "mary")
         self.assertEqual(result["role"], "APPROVER")
+        self.assertEqual(result["answer"], "ok")
+        self.assertFalse(result["cache_hit"])
         mock_ask.assert_called_once()
         self.assertEqual(mock_ask.call_args.args[2]["role"], "APPROVER")
+
+    @patch("app.api.agent_api.ask_agent")
+    @patch("app.api.agent_api.get_active_user")
+    def test_chat_includes_cache_hit_flag(self, mock_get_user, mock_ask):
+        import asyncio
+
+        from app.api.agent_api import ChatRequest
+
+        mock_get_user.return_value = {
+            "user_id": "john",
+            "full_name": "John",
+            "role": "EMPLOYEE",
+        }
+        mock_ask.return_value = {
+            "answer": "Your six-month premium is $1,204.00.",
+            "cache_hit": True,
+        }
+        result = asyncio.run(
+            chat(
+                ChatRequest(
+                    question="What is my insurance premium?",
+                    thread_id="t-1",
+                    user_id="john",
+                )
+            )
+        )
+        self.assertEqual(result["answer"], "Your six-month premium is $1,204.00.")
+        self.assertTrue(result["cache_hit"])
 
 
 class AskAgentIdentityTests(unittest.TestCase):

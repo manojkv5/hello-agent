@@ -165,7 +165,8 @@ class SearchKnowledgeBaseToolTests(unittest.TestCase):
                 "safe driver discount included insurance quote",
                 "safe driver coverage",
                 "safe driver included policy",
-            ]
+            ],
+            rerank_query="Is Safe Driver included?",
         )
         self.assertEqual(payload["query"], "Is Safe Driver included?")
         self.assertEqual(

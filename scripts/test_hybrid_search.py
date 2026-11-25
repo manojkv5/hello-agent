@@ -28,8 +28,8 @@ def _preview(text: str, limit: int = 240) -> str:
 
 
 def run_query(query: str) -> dict:
-    vector_hits = search_vector_chunks(query, top_k=10)
-    keyword_hits = search_keyword_chunks(query, top_k=10)
+    vector_hits = search_vector_chunks(query, top_k=20)
+    keyword_hits = search_keyword_chunks(query, top_k=20)
     combined = combine_rrf(vector_hits, keyword_hits)
     final = combined[:5]
     return {

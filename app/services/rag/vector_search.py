@@ -4,7 +4,7 @@ from app.services.rag import embedding_service, rag_repository
 from app.services.rag.embedding_service import EmbeddingError
 from app.services.rag.rag_repository import RagRepositoryError
 
-DEFAULT_VECTOR_TOP_K = 10
+DEFAULT_VECTOR_TOP_K = 20
 
 
 def search_vector_chunks(

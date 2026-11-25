@@ -5,6 +5,7 @@ from psycopg import Error as PsycopgError
 from psycopg.rows import dict_row
 
 from app.db import get_connection
+from app.persistence import conversation_transcript
 from app.services import service as conversation_registry
 from app.services.service import ConversationDeleteError, ConversationNotFound
 
@@ -73,6 +74,9 @@ def _delete_checkpoints_and_registry(thread_id: str) -> None:
     """Delete LangGraph checkpoints/writes via DynamoDBSaver, then the registry row."""
     try:
         conversation_registry.chat_agent.delete_thread(thread_id)
+        conversation_registry.rag_agent.delete_thread(thread_id)
+        conversation_registry.purchase_order_agent.delete_thread(thread_id)
+        conversation_transcript.delete_transcript(thread_id)
         conversation_registry.conversations_table.delete_item(
             Key={
                 "PK": conversation_registry._user_pk(),

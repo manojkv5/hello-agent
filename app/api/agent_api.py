@@ -1,6 +1,15 @@
+import time
+
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from app.observability.chat_metrics import (
+    elapsed_ms,
+    log_llm_metrics,
+    log_request_metrics,
+    record_question,
+    start_chat_metrics,
+)
 from app.services.service import ask_agent
 from app.services.user_service import UserInactive, UserNotFound, get_active_user
 
@@ -19,5 +28,22 @@ async def chat(request: ChatRequest) -> dict:
         user = get_active_user(request.user_id)
     except (UserNotFound, UserInactive):
         raise HTTPException(status_code=403, detail="Unknown or inactive user")
-    answer = await ask_agent(request.question, request.thread_id, user)
-    return {"answer": answer, "user_id": user["user_id"], "role": user["role"]}
+    start_chat_metrics()
+    record_question(request.question)
+    started = time.perf_counter()
+    try:
+        result = await ask_agent(request.question, request.thread_id, user)
+        cache_hit = False
+        answer = result
+        if isinstance(result, dict) and "answer" in result:
+            answer = result["answer"]
+            cache_hit = bool(result.get("cache_hit", False))
+        return {
+            "answer": answer,
+            "user_id": user["user_id"],
+            "role": user["role"],
+            "cache_hit": cache_hit,
+        }
+    finally:
+        log_llm_metrics()
+        log_request_metrics(elapsed_ms(started))

@@ -5,7 +5,7 @@ from psycopg.rows import dict_row
 from app.db import get_connection
 from app.services.rag.rag_repository import MAX_TOP_K, RagRepositoryError
 
-DEFAULT_KEYWORD_TOP_K = 10
+DEFAULT_KEYWORD_TOP_K = 20
 
 KEYWORD_SEARCH_SQL = """
 SELECT
