@@ -30,23 +30,30 @@ JUDGE_SYSTEM = SystemMessage(
         "You are a strict RAG answer judge. Compare the assistant answer only to the "
         "supplied evidence passages. Ignore prior conversation, general knowledge, and "
         "any mention of unused retrieval candidates; those candidates are not evidence.\n"
-        "Score two dimensions separately:\n"
+        "Score three dimensions separately:\n"
         "A. factual_correctness: claims in the answer are explicitly supported; numbers "
         "and coverage limits appear as the same values in a cited passage; nothing is invented. "
         "A coverage name without a dollar figure does not support a dollar claim. "
         "A cautious 'not in the retrieved evidence' answer can still be factually correct.\n"
         "B. required_information_complete: the answer supplies the specific information "
-        "the user asked for (for example a liability dollar amount). A factually safe "
-        "fallback is NOT complete if the user asked for a value that is absent from these "
-        "passages. Do not guess the missing value.\n"
+        "the user asked for (for example a liability dollar amount, or which company "
+        "issued a quote). A factually safe fallback is NOT complete if the user asked "
+        "for a value or identity that is absent from these passages. Do not guess.\n"
+        "C. answers_the_question: the answer is directed at the user's question. "
+        "A supported summary of other quote details (coverages, assumptions, PIP, "
+        "liability, discounts) is NOT a complete or on-target answer if the asked "
+        "fact is missing or only buried in unrelated detail. Extra supported detail "
+        "is allowed only when the asked fact is also stated clearly.\n"
         "Decide:\n"
-        "- PASS: factually correct AND complete.\n"
+        "- PASS: factually correct AND complete AND answers the question.\n"
         "- RETRY: the requested information is missing from these passages, and unused "
         "retrieval candidates exist (you will be told only yes/no, not their text).\n"
         "- FAIL: unsupported/invented claims, or the requested information is unavailable "
+        "and no unused candidates remain, or the answer does not address the question "
         "and no unused candidates remain.\n"
         "Return JSON only with keys decision, reason, missing_information, "
-        "factual_correctness, required_information_complete, claim_support. "
+        "factual_correctness, required_information_complete, answers_the_question, "
+        "claim_support. "
         "claim_support is a list of {claim, passage, supported} objects."
     )
 )
@@ -61,6 +68,21 @@ _VALUE_QUESTION_TERMS = (
     "dollar",
     "coverage for",
 )
+_IDENTITY_QUESTION_TERMS = (
+    "quote i have from",
+    "insurance quote i have from",
+    "what insurance quote",
+    "which insurer",
+    "which insurance company",
+    "who is my insurer",
+    "who issued",
+    "quote from",
+)
+_INSURER_CANDIDATE = re.compile(
+    r"(?:from|by|insurer|carrier|company)\s+(?:the\s+)?([A-Za-z][A-Za-z0-9&]+)",
+    re.IGNORECASE,
+)
+_INSURER_SKIP = frozenset({"the", "a", "an", "this", "your", "our", "for", "and"})
 _UNAVAILABLE_TERMS = (
     "not enough",
     "do not provide",
@@ -99,6 +121,7 @@ class JudgeVerdict:
     missing_information: str = ""
     factual_correctness: bool | None = None
     required_information_complete: bool | None = None
+    answers_the_question: bool | None = None
 
 
 def _llm():
@@ -163,14 +186,17 @@ def parse_verdict(raw) -> JudgeVerdict:
             decision="FAIL",
             reason="Judge decision was missing or invalid.",
         )
+    answers = _as_bool(payload.get("answers_the_question"))
+    complete = _as_bool(payload.get("required_information_complete"))
+    if answers is False:
+        complete = False
     return JudgeVerdict(
         decision=decision,
         reason=str(payload.get("reason") or "").strip(),
         missing_information=str(payload.get("missing_information") or "").strip(),
         factual_correctness=_as_bool(payload.get("factual_correctness")),
-        required_information_complete=_as_bool(
-            payload.get("required_information_complete")
-        ),
+        required_information_complete=complete,
+        answers_the_question=answers,
     )
 
 
@@ -189,6 +215,87 @@ def _as_bool(value) -> bool | None:
 def requests_specific_value(question: str) -> bool:
     text = " ".join((question or "").casefold().split())
     return any(term in text for term in _VALUE_QUESTION_TERMS)
+
+
+def _normalized_question(question: str) -> str:
+    text = re.sub(r"[^a-z0-9\s]", " ", (question or "").casefold())
+    return " ".join(text.split())
+
+
+def requests_insurer_identity(question: str) -> bool:
+    text = _normalized_question(question)
+    return any(term in text for term in _IDENTITY_QUESTION_TERMS)
+
+
+def insurer_candidates_from_evidence(chunks: list) -> list[str]:
+    evidence = " ".join(
+        str(item.get("content") or "")
+        for item in chunks or []
+        if isinstance(item, dict)
+    )
+    found = []
+    seen = set()
+    for match in _INSURER_CANDIDATE.finditer(evidence):
+        name = (match.group(1) or "").strip()
+        key = name.casefold()
+        if len(key) < 3 or key in seen or key in _INSURER_SKIP:
+            continue
+        seen.add(key)
+        found.append(name)
+    return found
+
+
+def answer_names_insurer(answer: str, chunks: list) -> bool:
+    names = insurer_candidates_from_evidence(chunks)
+    if not names:
+        return True
+    text = " ".join((answer or "").casefold().split())
+    return any(name.casefold() in text for name in names)
+
+
+def insurer_identity_diagnostic(
+    question: str,
+    answer: str,
+    chunks: list,
+    retry_count: int,
+    unused_count: int,
+) -> dict | None:
+    """Public diagnostic for the insurer-identity completeness check. None if unused."""
+    if not requests_insurer_identity(question):
+        return None
+    expected = insurer_candidates_from_evidence(chunks)
+    found = answer_names_insurer(answer, chunks)
+    can_retry = int(retry_count or 0) < MAX_RETRIES and int(unused_count or 0) > 0
+    if found:
+        result = "PASS"
+    elif can_retry:
+        result = "RETRY"
+    else:
+        result = "FAIL"
+    return {
+        "identity_check_type": "insurer",
+        "expected_identity": ", ".join(expected),
+        "identity_found_in_answer": found,
+        "identity_check_result": result,
+    }
+
+
+def _log_insurer_identity_diagnostic(fields: dict) -> None:
+    logger.info(
+        "identity_check_type=%s expected_identity=%s "
+        "identity_found_in_answer=%s identity_check_result=%s",
+        fields["identity_check_type"],
+        fields["expected_identity"],
+        fields["identity_found_in_answer"],
+        fields["identity_check_result"],
+    )
+    print(
+        f"identity_check_type={fields['identity_check_type']} "
+        f"expected_identity={fields['expected_identity']} "
+        f"identity_found_in_answer={fields['identity_found_in_answer']} "
+        f"identity_check_result={fields['identity_check_result']}",
+        flush=True,
+    )
 
 
 def answer_reports_missing(answer: str) -> bool:
@@ -300,7 +407,23 @@ def apply_completeness_gate(
             "Requested value is not present in the supplied evidence. "
             "A safe fallback is not complete."
         )
+    identity = insurer_identity_diagnostic(
+        question, answer, chunks, retry_count, unused_count
+    )
+    if identity is not None:
+        _log_insurer_identity_diagnostic(identity)
+        if complete is not False and not identity["identity_found_in_answer"]:
+            complete = False
+            missing = missing or (
+                "The answer does not identify the insurer asked about, even if "
+                "other supported quote details are present."
+            )
+    answers = verdict.answers_the_question
+    if answers is False:
+        complete = False
+        missing = missing or "The answer does not address the user's question."
     can_retry = int(retry_count or 0) < MAX_RETRIES and int(unused_count or 0) > 0
+    dimensions_ok = factual is True and complete is True and answers is True
     if factual is False:
         decision = "RETRY" if can_retry else "FAIL"
         reason = missing or verdict.reason or "Answer contains unsupported claims."
@@ -350,12 +473,37 @@ def apply_completeness_gate(
         )
     if verdict.decision == "FAIL":
         return verdict
+    if not dimensions_ok:
+        reason = (
+            missing
+            or verdict.reason
+            or "Judge did not explicitly confirm factual correctness, "
+            "completeness, and that the answer addresses the question."
+        )
+        if can_retry:
+            return JudgeVerdict(
+                decision="RETRY",
+                reason=reason,
+                missing_information=missing or reason,
+                factual_correctness=factual,
+                required_information_complete=complete,
+                answers_the_question=answers,
+            )
+        return JudgeVerdict(
+            decision="FAIL",
+            reason=reason,
+            missing_information=missing or reason,
+            factual_correctness=factual,
+            required_information_complete=complete,
+            answers_the_question=answers,
+        )
     return JudgeVerdict(
         decision="PASS",
         reason=verdict.reason,
         missing_information=missing,
-        factual_correctness=True if factual is not False else factual,
-        required_information_complete=True if complete is not False else complete,
+        factual_correctness=True,
+        required_information_complete=True,
+        answers_the_question=True,
     )
 
 

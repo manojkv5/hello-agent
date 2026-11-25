@@ -13,12 +13,17 @@ from langgraph.graph import END
 from app.agents import rag_agent
 from app.agents.answer_judge import (
     SAFE_FALLBACK,
+    JudgeVerdict,
+    apply_completeness_gate,
     apply_evidence_gate,
     apply_retry_limit,
+    insurer_candidates_from_evidence,
+    insurer_identity_diagnostic,
     judge_answer,
     last_generated_answer,
     numeric_tokens,
     parse_verdict,
+    requests_insurer_identity,
     route_after_judge,
     run_answer_judge,
     unsupported_numeric_claims,
@@ -91,7 +96,9 @@ class JudgeNodeTests(unittest.IsolatedAsyncioTestCase):
             "app.agents.answer_judge.judge_answer",
             new=AsyncMock(
                 return_value=parse_verdict(
-                    '{"decision":"PASS","reason":"supported","missing_information":""}'
+                    '{"decision":"PASS","reason":"supported","missing_information":"",'
+                    '"factual_correctness":true,"required_information_complete":true,'
+                    '"answers_the_question":true}'
                 )
             ),
         ):
@@ -567,7 +574,7 @@ class RecoveryAndCacheTests(unittest.IsolatedAsyncioTestCase):
                 return_value=parse_verdict(
                     '{"decision":"PASS","reason":"$79.60 is supported by recovered evidence",'
                     '"factual_correctness":true,"required_information_complete":true,'
-                    '"missing_information":""}'
+                    '"answers_the_question":true,"missing_information":""}'
                 )
             ),
         ):
@@ -630,7 +637,7 @@ class RecoveryAndCacheTests(unittest.IsolatedAsyncioTestCase):
                 return_value=parse_verdict(
                     '{"decision":"PASS","reason":"supported",'
                     '"factual_correctness":true,"required_information_complete":true,'
-                    '"missing_information":""}'
+                    '"answers_the_question":true,"missing_information":""}'
                 )
             ),
         ):
@@ -655,7 +662,9 @@ class RecoveryAndCacheTests(unittest.IsolatedAsyncioTestCase):
             "app.agents.answer_judge.judge_answer",
             new=AsyncMock(
                 return_value=parse_verdict(
-                    '{"decision":"PASS","reason":"passage [2] states $500,000","missing_information":""}'
+                    '{"decision":"PASS","reason":"passage [2] states $500,000",'
+                    '"factual_correctness":true,"required_information_complete":true,'
+                    '"answers_the_question":true,"missing_information":""}'
                 )
             ),
         ):
@@ -754,7 +763,7 @@ class RecoveryAndCacheTests(unittest.IsolatedAsyncioTestCase):
                 return_value=parse_verdict(
                     '{"decision":"PASS","reason":"amount in passage 2",'
                     '"factual_correctness":true,"required_information_complete":true,'
-                    '"missing_information":""}'
+                    '"answers_the_question":true,"missing_information":""}'
                 )
             ),
         ):
@@ -800,5 +809,288 @@ class RecoveryAndCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(11, extra_indexes)
 
 
+INSURER_QUESTION = "What insurance quote I have from?"
+ALLSTATE_EVIDENCE = (
+    "This insurance quote is from Allstate for a New Jersey homeowners policy."
+)
+COVERAGE_DUMP = (
+    "The quote assumptions include replacement cost. Coverage options include "
+    "family liability protection and personal injury protection. Liability "
+    "coverage can help pay if you are legally obligated for injuries."
+)
+
+
+class InsurerQuestionFocusTests(unittest.IsolatedAsyncioTestCase):
+    def test_direct_insurer_question_is_detected(self):
+        self.assertTrue(requests_insurer_identity(INSURER_QUESTION))
+        self.assertEqual(
+            insurer_candidates_from_evidence([_chunk(1, ALLSTATE_EVIDENCE)]),
+            ["Allstate"],
+        )
+
+    def test_identity_diagnostic_pass_when_answer_names_allstate(self):
+        diagnostic = insurer_identity_diagnostic(
+            INSURER_QUESTION,
+            "Your insurance quote is from Allstate.",
+            [_chunk(1, ALLSTATE_EVIDENCE)],
+            retry_count=0,
+            unused_count=8,
+        )
+        self.assertEqual(
+            diagnostic,
+            {
+                "identity_check_type": "insurer",
+                "expected_identity": "Allstate",
+                "identity_found_in_answer": True,
+                "identity_check_result": "PASS",
+            },
+        )
+
+    def test_identity_diagnostic_retry_when_answer_omits_allstate(self):
+        diagnostic = insurer_identity_diagnostic(
+            INSURER_QUESTION,
+            COVERAGE_DUMP,
+            [_chunk(1, ALLSTATE_EVIDENCE)],
+            retry_count=0,
+            unused_count=8,
+        )
+        self.assertEqual(
+            diagnostic,
+            {
+                "identity_check_type": "insurer",
+                "expected_identity": "Allstate",
+                "identity_found_in_answer": False,
+                "identity_check_result": "RETRY",
+            },
+        )
+
+    def test_identity_diagnostic_logged_for_pass_and_retry(self):
+        pass_verdict = parse_verdict(
+            '{"decision":"PASS","reason":"Allstate is stated",'
+            '"factual_correctness":true,"required_information_complete":true,'
+            '"answers_the_question":true,"missing_information":""}'
+        )
+        with patch("app.agents.answer_judge.logger") as mock_logger:
+            apply_completeness_gate(
+                pass_verdict,
+                question=INSURER_QUESTION,
+                answer="Your insurance quote is from Allstate.",
+                chunks=[_chunk(1, ALLSTATE_EVIDENCE)],
+                retry_count=0,
+                unused_count=8,
+            )
+            omit_verdict = parse_verdict(
+                '{"decision":"PASS","reason":"coverage details are supported",'
+                '"factual_correctness":true,"required_information_complete":true,'
+                '"answers_the_question":true,"missing_information":""}'
+            )
+            apply_completeness_gate(
+                omit_verdict,
+                question=INSURER_QUESTION,
+                answer=COVERAGE_DUMP,
+                chunks=[_chunk(1, ALLSTATE_EVIDENCE)],
+                retry_count=0,
+                unused_count=8,
+            )
+        messages = [call.args[0] % call.args[1:] for call in mock_logger.info.call_args_list]
+        self.assertTrue(
+            any(
+                "identity_check_type=insurer" in item
+                and "expected_identity=Allstate" in item
+                and "identity_found_in_answer=True" in item
+                and "identity_check_result=PASS" in item
+                for item in messages
+            )
+        )
+        self.assertTrue(
+            any(
+                "identity_check_type=insurer" in item
+                and "expected_identity=Allstate" in item
+                and "identity_found_in_answer=False" in item
+                and "identity_check_result=RETRY" in item
+                for item in messages
+            )
+        )
+
+    async def test_answer_that_identifies_allstate_can_pass(self):
+        with patch(
+            "app.agents.answer_judge.judge_answer",
+            new=AsyncMock(
+                return_value=parse_verdict(
+                    '{"decision":"PASS","reason":"Allstate is stated in the evidence",'
+                    '"factual_correctness":true,"required_information_complete":true,'
+                    '"answers_the_question":true,"missing_information":""}'
+                )
+            ),
+        ):
+            result = await run_answer_judge(
+                {
+                    "messages": [
+                        HumanMessage(content=INSURER_QUESTION),
+                        AIMessage(content="Your insurance quote is from Allstate."),
+                    ],
+                    "evidence_chunks": [_chunk(1, ALLSTATE_EVIDENCE)],
+                    "judge_retry_count": 0,
+                }
+            )
+        self.assertEqual(result["judge_decision"], "PASS")
+        self.assertTrue(result["judge_validated"])
+        self.assertNotIn("messages", result)
+
+    async def test_supported_irrelevant_coverage_details_do_not_pass(self):
+        with patch(
+            "app.agents.answer_judge.judge_answer",
+            new=AsyncMock(
+                return_value=parse_verdict(
+                    '{"decision":"PASS","reason":"coverage details are supported",'
+                    '"factual_correctness":true,"required_information_complete":true,'
+                    '"answers_the_question":true,"missing_information":""}'
+                )
+            ),
+        ):
+            result = await run_answer_judge(
+                {
+                    "messages": [
+                        HumanMessage(content=INSURER_QUESTION),
+                        AIMessage(content=COVERAGE_DUMP),
+                    ],
+                    "evidence_chunks": [
+                        _chunk(1, ALLSTATE_EVIDENCE),
+                        _chunk(
+                            2,
+                            "Family liability protection and personal injury protection "
+                            "are available on the quote.",
+                        ),
+                    ],
+                    "cross_encoder_ranked": [_chunk(index) for index in range(1, 12)],
+                    "judge_retry_count": 0,
+                }
+            )
+        self.assertEqual(result["judge_decision"], "RETRY")
+        self.assertFalse(result["judge_validated"])
+        self.assertEqual(
+            route_after_judge({**result, "judge_retry_count": 0}),
+            "recover_evidence",
+        )
+
+    async def test_answer_that_omits_insurer_fails_after_retry(self):
+        with patch(
+            "app.agents.answer_judge.judge_answer",
+            new=AsyncMock(
+                return_value=parse_verdict(
+                    '{"decision":"PASS","reason":"supported quote summary",'
+                    '"factual_correctness":true,"required_information_complete":true,'
+                    '"answers_the_question":true,"missing_information":""}'
+                )
+            ),
+        ):
+            result = await run_answer_judge(
+                {
+                    "messages": [
+                        HumanMessage(content=INSURER_QUESTION),
+                        AIMessage(content=COVERAGE_DUMP),
+                    ],
+                    "evidence_chunks": [_chunk(1, ALLSTATE_EVIDENCE)],
+                    "judge_retry_count": 1,
+                }
+            )
+        self.assertEqual(result["judge_decision"], "FAIL")
+        self.assertFalse(result["judge_validated"])
+        self.assertEqual(result["messages"][0].content, SAFE_FALLBACK)
+
+    def test_llm_off_target_flag_marks_answer_incomplete(self):
+        verdict = parse_verdict(
+            '{"decision":"PASS","reason":"facts are supported",'
+            '"factual_correctness":true,"required_information_complete":true,'
+            '"answers_the_question":false,"missing_information":""}'
+        )
+        gated = apply_completeness_gate(
+            verdict,
+            question="What is my family liability limit?",
+            answer="The quote mentions several optional coverages.",
+            chunks=[_chunk(7, "family liability protection $ 500, 000 included")],
+            retry_count=1,
+            unused_count=0,
+        )
+        self.assertEqual(gated.decision, "FAIL")
+        self.assertFalse(gated.required_information_complete)
+
+
+class ExplicitDimensionPassTests(unittest.TestCase):
+    def _gate(self, verdict, unused_count=0, retry_count=0):
+        return apply_completeness_gate(
+            verdict,
+            question="What is my family liability limit?",
+            answer="Family liability protection is $500,000 per occurrence.",
+            chunks=[_chunk(7, "family liability protection $ 500, 000 included")],
+            retry_count=retry_count,
+            unused_count=unused_count,
+        )
+
+    def test_all_three_dimensions_true_pass(self):
+        verdict = parse_verdict(
+            '{"decision":"PASS","reason":"ok","factual_correctness":true,'
+            '"required_information_complete":true,"answers_the_question":true}'
+        )
+        gated = self._gate(verdict)
+        self.assertEqual(gated.decision, "PASS")
+        self.assertTrue(gated.factual_correctness)
+        self.assertTrue(gated.required_information_complete)
+        self.assertTrue(gated.answers_the_question)
+
+    def test_each_dimension_false_never_passes(self):
+        cases = [
+            {"factual_correctness": False, "required_information_complete": True, "answers_the_question": True},
+            {"factual_correctness": True, "required_information_complete": False, "answers_the_question": True},
+            {"factual_correctness": True, "required_information_complete": True, "answers_the_question": False},
+        ]
+        for fields in cases:
+            with self.subTest(**fields):
+                gated = self._gate(JudgeVerdict(decision="PASS", reason="ok", **fields))
+                self.assertNotEqual(gated.decision, "PASS")
+
+    def test_each_dimension_missing_never_passes(self):
+        cases = [
+            {"required_information_complete": True, "answers_the_question": True},
+            {"factual_correctness": True, "answers_the_question": True},
+            {"factual_correctness": True, "required_information_complete": True},
+        ]
+        for fields in cases:
+            with self.subTest(**fields):
+                gated = self._gate(JudgeVerdict(decision="PASS", reason="ok", **fields))
+                self.assertNotEqual(gated.decision, "PASS")
+
+    def test_each_dimension_null_never_passes(self):
+        payloads = [
+            '{"decision":"PASS","reason":"ok","factual_correctness":null,'
+            '"required_information_complete":true,"answers_the_question":true}',
+            '{"decision":"PASS","reason":"ok","factual_correctness":true,'
+            '"required_information_complete":null,"answers_the_question":true}',
+            '{"decision":"PASS","reason":"ok","factual_correctness":true,'
+            '"required_information_complete":true,"answers_the_question":null}',
+            '{"decision":"PASS","reason":"ok","factual_correctness":"maybe",'
+            '"required_information_complete":true,"answers_the_question":true}',
+        ]
+        for raw in payloads:
+            with self.subTest(raw=raw):
+                gated = self._gate(parse_verdict(raw))
+                self.assertNotEqual(gated.decision, "PASS")
+
+    def test_missing_dimension_retries_when_candidates_remain(self):
+        gated = self._gate(
+            JudgeVerdict(
+                decision="PASS",
+                reason="ok",
+                factual_correctness=True,
+                required_information_complete=True,
+            ),
+            unused_count=3,
+            retry_count=0,
+        )
+        self.assertEqual(gated.decision, "RETRY")
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
