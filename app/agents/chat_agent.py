@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 from dotenv import load_dotenv
-from langchain_core.messages import SystemMessage
+from langchain_core.messages import AIMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_openai import ChatOpenAI
@@ -116,9 +116,12 @@ def _build_graph(tools: list):
             thread_id,
             state.get("messages") or [],
         )
-        response = await llm_with_tools.ainvoke(
-            [*prompt_prefix(_TOOL_HINT, CHAT_CATEGORIES), *extra, *state["messages"]]
-        )
+        prompt = [*prompt_prefix(_TOOL_HINT, CHAT_CATEGORIES), *extra, *state["messages"]]
+        response = None
+        async for chunk in llm_with_tools.astream(prompt):
+            response = chunk if response is None else response + chunk
+        if response is None:
+            response = AIMessage(content="")
         record_llm_call(response, elapsed_ms(started), role="generation")
         return {"messages": [response]}
 
@@ -157,14 +160,18 @@ async def initialize() -> None:
     _graph = _build_graph(all_tools)
 
 
-def _message_text(message) -> str:
+def _raw_message_text(message) -> str:
     content = getattr(message, "content", "")
     if isinstance(content, list):
         return "".join(
             part.get("text", "") if isinstance(part, dict) else str(part)
             for part in content
         )
-    return str(content or "").strip()
+    return str(content or "")
+
+
+def _message_text(message) -> str:
+    return _raw_message_text(message).strip()
 
 
 def append_visible_turn(thread_id: str, question: str, answer: str) -> None:
@@ -185,6 +192,23 @@ def append_visible_turn(thread_id: str, question: str, answer: str) -> None:
         print(f"chat visible-turn update skipped: {exc.__class__.__name__}")
 
 
+def _visible_assistant_text(message) -> str:
+    kind = getattr(message, "type", "")
+    if kind in {"human", "tool", "system"}:
+        return ""
+    if getattr(message, "tool_calls", None) or getattr(
+        message, "tool_call_chunks", None
+    ):
+        return ""
+    return _raw_message_text(message)
+
+
+def _unpack_messages_chunk(item):
+    if isinstance(item, tuple) and len(item) == 2:
+        return item[0], item[1] if isinstance(item[1], dict) else {}
+    return item, {}
+
+
 async def ask(question: str, thread_id: str) -> dict:
     graph = _require_graph()
     config = {"configurable": {"thread_id": thread_id}}
@@ -196,8 +220,40 @@ async def ask(question: str, thread_id: str) -> dict:
         {"messages": [{"role": "user", "content": question}]},
         config,
     )
-    _print_trace(result["messages"][prior_count:])  # TRACE ONLY
-    answer = _message_text(result["messages"][-1])
+    return _persist_turn(question, thread_id, result, prior_count=prior_count)
+
+
+async def stream_ask(question: str, thread_id: str):
+    """Yield visible assistant text from LangGraph messages streaming."""
+    graph = _require_graph()
+    config = {"configurable": {"thread_id": thread_id}}
+    snapshot = graph.get_state(config)
+    prior_count = (
+        len(snapshot.values.get("messages", [])) if snapshot.values else 0
+    )
+    async for item in graph.astream(
+        {"messages": [{"role": "user", "content": question}]},
+        config,
+        stream_mode="messages",
+    ):
+        message, _metadata = _unpack_messages_chunk(item)
+        text = _visible_assistant_text(message)
+        if text:
+            yield text
+    values = graph.get_state(config).values or {}
+    _persist_turn(question, thread_id, values, prior_count=prior_count)
+
+
+def _persist_turn(
+    question: str,
+    thread_id: str,
+    values: dict,
+    prior_count: int | None = None,
+) -> dict:
+    messages = values.get("messages") or []
+    if prior_count is not None:
+        _print_trace(messages[prior_count:])  # TRACE ONLY
+    answer = _message_text(messages[-1]) if messages else ""
     append_turn(thread_id, question, answer, source="chat")
     return {"answer": answer, "cache_hit": False}
 

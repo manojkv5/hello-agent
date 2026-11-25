@@ -1,6 +1,8 @@
+import json
 import time
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from app.observability.chat_metrics import (
@@ -10,7 +12,7 @@ from app.observability.chat_metrics import (
     record_question,
     start_chat_metrics,
 )
-from app.services.service import ask_agent
+from app.services.service import ask_agent, stream_chat_turn
 from app.services.user_service import UserInactive, UserNotFound, get_active_user
 
 router = APIRouter()
@@ -47,3 +49,48 @@ async def chat(request: ChatRequest) -> dict:
     finally:
         log_llm_metrics()
         log_request_metrics(elapsed_ms(started))
+
+
+def _sse(event: dict) -> str:
+    return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+
+@router.post("/chat/stream")
+async def chat_stream(request: ChatRequest, http_request: Request):
+    try:
+        user = get_active_user(request.user_id)
+    except (UserNotFound, UserInactive):
+        raise HTTPException(status_code=403, detail="Unknown or inactive user")
+    start_chat_metrics()
+    record_question(request.question)
+    started = time.perf_counter()
+
+    async def generate():
+        try:
+            async for event in stream_chat_turn(
+                request.question, request.thread_id, user
+            ):
+                if await http_request.is_disconnected():
+                    break
+                yield _sse(event)
+        except Exception:
+            yield _sse(
+                {
+                    "type": "error",
+                    "message": "Something went wrong. Please try again.",
+                    "thread_id": request.thread_id,
+                }
+            )
+        finally:
+            log_llm_metrics()
+            log_request_metrics(elapsed_ms(started))
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )

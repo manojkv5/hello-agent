@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useCurrentUser } from './CurrentUserContext.jsx'
 import HomeLink from './HomeLink.jsx'
 import UserSelector from './UserSelector.jsx'
@@ -51,6 +51,7 @@ function ChatPage() {
   const [historyError, setHistoryError] = useState('')
   const [pendingDelete, setPendingDelete] = useState(null)
   const [deleting, setDeleting] = useState(false)
+  const abortRef = useRef(null)
   const { userId } = useCurrentUser()
 
   function conversationsUrl(threadId) {
@@ -83,10 +84,17 @@ function ChatPage() {
     handleNewChat()
   }, [userId])
 
+  function cancelStream() {
+    abortRef.current?.abort()
+    abortRef.current = null
+  }
+
   function handleNewChat() {
+    cancelStream()
     setThreadId(crypto.randomUUID())
     setMessages([])
     setQuestion('')
+    setLoading(false)
   }
 
   function openDeleteConversation(event, selectedId) {
@@ -179,6 +187,7 @@ function ChatPage() {
     if (loading || selectedId === threadId) {
       return
     }
+    cancelStream()
 
     try {
       const response = await fetch(conversationsUrl(selectedId))
@@ -201,44 +210,105 @@ function ChatPage() {
       return
     }
 
-    setMessages((current) => [...current, { role: 'user', text }])
+    cancelStream()
+    const controller = new AbortController()
+    abortRef.current = controller
+    const currentThreadId = threadId
+
+    setMessages((current) => [
+      ...current,
+      { role: 'user', text },
+      { role: 'assistant', text: '', streaming: true },
+    ])
     setQuestion('')
     setLoading(true)
 
+    const applyAssistant = (updater) => {
+      setMessages((current) => {
+        const next = [...current]
+        const last = next[next.length - 1]
+        if (!last || last.role !== 'assistant') {
+          return next
+        }
+        next[next.length - 1] = updater(last)
+        return next
+      })
+    }
+
     try {
-      const response = await fetch(`${API_BASE}/chat`, {
+      const response = await fetch(`${API_BASE}/chat/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           question: text,
-          thread_id: threadId,
+          thread_id: currentThreadId,
           user_id: userId,
         }),
+        signal: controller.signal,
       })
-
-      if (!response.ok) {
+      if (!response.ok || !response.body) {
         throw new Error(`Request failed with status ${response.status}`)
       }
 
-      const data = await response.json()
-      setMessages((current) => [
-        ...current,
-        {
-          role: 'assistant',
-          text: data.answer,
-          cache_hit: data.cache_hit === true,
-        },
-      ])
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) {
+          break
+        }
+        buffer += decoder.decode(value, { stream: true })
+        const frames = buffer.split('\n\n')
+        buffer = frames.pop() ?? ''
+        for (const frame of frames) {
+          for (const line of frame.split('\n')) {
+            if (!line.startsWith('data:')) {
+              continue
+            }
+            let event
+            try {
+              event = JSON.parse(line.slice(5).trim())
+            } catch {
+              continue
+            }
+            if (event.type === 'token') {
+              applyAssistant((last) => ({
+                ...last,
+                text: `${last.text || ''}${event.text || ''}`,
+              }))
+            } else if (event.type === 'error') {
+              applyAssistant((last) => ({
+                ...last,
+                text:
+                  last.text ||
+                  event.message ||
+                  'Sorry, I could not complete that request.',
+                streaming: false,
+              }))
+            } else if (event.type === 'complete') {
+              applyAssistant((last) => ({ ...last, streaming: false }))
+            }
+          }
+        }
+      }
+      applyAssistant((last) => ({ ...last, streaming: false }))
       await loadConversations()
-    } catch {
-      setMessages((current) => [
-        ...current,
-        {
-          role: 'assistant',
-          text: 'Sorry, I could not reach the agent. Make sure the API is running on port 8000, then try again.',
-        },
-      ])
+    } catch (error) {
+      if (error?.name === 'AbortError') {
+        return
+      }
+      applyAssistant((last) => ({
+        ...last,
+        text:
+          last.text ||
+          'Sorry, I could not reach the agent. Make sure the API is running on port 8000, then try again.',
+        streaming: false,
+      }))
     } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null
+      }
       setLoading(false)
     }
   }
@@ -333,7 +403,13 @@ function ChatPage() {
               )}
             </div>
           ))}
-          {loading && <p className="chat-thinking">Thinking...</p>}
+          {loading && (
+            <p className="chat-thinking">
+              {messages[messages.length - 1]?.streaming
+                ? 'Streaming...'
+                : 'Thinking...'}
+            </p>
+          )}
         </section>
 
         <form

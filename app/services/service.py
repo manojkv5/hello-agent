@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime, timezone
 
 import boto3
@@ -7,6 +8,8 @@ from app.agents import chat_agent, purchase_order_agent, rag_agent, supervisor_a
 from app.memory.memory_service import apply_explicit_memory
 from app.persistence.conversation_transcript import append_turn, list_visible_messages
 from app.workflows import approval_workflow
+
+logger = logging.getLogger(__name__)
 
 TITLE_MAX_LENGTH = 60
 USER_ID = "local-user"  # Legacy DynamoDB PK only; new writes use the request user.
@@ -119,6 +122,46 @@ async def ask_agent(question: str, thread_id: str, user: dict) -> str:
             append_turn(thread_id, question, memory_reply, source="memory")
             return {"answer": memory_reply, "cache_hit": False}
         return await supervisor_agent.ask(question, thread_id)
+
+
+def _answer_text(result) -> str:
+    if isinstance(result, dict) and "answer" in result:
+        return str(result.get("answer") or "")
+    return str(result or "")
+
+
+async def stream_chat_turn(question: str, thread_id: str, user: dict):
+    """SSE event dicts. Chat uses LangGraph astream; RAG/PO reuse ask() as one token."""
+    with identity.use_user(user):
+        _save_conversation_metadata(question, thread_id)
+        try:
+            memory_reply = apply_explicit_memory(question)
+            if memory_reply:
+                append_turn(thread_id, question, memory_reply, source="memory")
+                yield {"type": "token", "text": memory_reply, "thread_id": thread_id}
+                yield {"type": "complete", "thread_id": thread_id}
+                return
+            if purchase_order_agent.has_pending_clarification(thread_id):
+                destination = supervisor_agent.PURCHASE_ORDER
+            else:
+                destination = await supervisor_agent.classify(question, thread_id)
+            if destination == supervisor_agent.CHAT:
+                async for text in chat_agent.stream_ask(question, thread_id):
+                    yield {"type": "token", "text": text, "thread_id": thread_id}
+            elif destination == supervisor_agent.RAG:
+                result = await rag_agent.ask(question, thread_id)
+                yield {"type": "token", "text": _answer_text(result), "thread_id": thread_id}
+            else:
+                result = await purchase_order_agent.ask(question, thread_id)
+                yield {"type": "token", "text": _answer_text(result), "thread_id": thread_id}
+            yield {"type": "complete", "thread_id": thread_id}
+        except Exception:
+            logger.exception("chat stream failed")
+            yield {
+                "type": "error",
+                "message": "Something went wrong. Please try again.",
+                "thread_id": thread_id,
+            }
 
 
 def list_conversations() -> list[dict]:
