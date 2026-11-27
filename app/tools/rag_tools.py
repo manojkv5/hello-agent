@@ -6,7 +6,12 @@ import time
 
 from langchain.tools import tool
 
-from app.observability.chat_metrics import elapsed_ms, log_metric, record_llm_context
+from app.observability.chat_metrics import (
+    elapsed_ms,
+    log_metric,
+    record_kb_search,
+    record_llm_context,
+)
 from app.services.rag.embedding_service import EmbeddingError
 from app.services.rag.multi_query_generator import generate_alternative_queries
 from app.services.rag.multi_query_search import search_multi_query
@@ -97,6 +102,7 @@ def _search(query: str) -> dict:
         payload["message"] = (
             "The knowledge base is empty. No matching passages were found."
         )
+    record_kb_search()
     record_llm_context(
         rewritten_query=search_query,
         search_queries=search_queries,

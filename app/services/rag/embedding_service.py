@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 EMBEDDING_DIMENSIONS = 384
 MAX_SEQUENCE_LENGTH = 256
@@ -10,21 +12,31 @@ CHUNK_OVERLAP_TOKENS = 40
 ENCODE_BATCH_SIZE = 32
 
 _model = None
+_model_load_ms: float | None = None
 
 
 class EmbeddingError(ValueError):
     """Raised when input text or generated embeddings are invalid."""
 
 
+def last_model_load_ms() -> float | None:
+    """Duration of the most recent cold model load, or None if already loaded."""
+    return _model_load_ms
+
+
 def get_model():
     """Load the MiniLM model once and reuse it for later calls."""
-    global _model
+    global _model, _model_load_ms
     if _model is None:
         from sentence_transformers import SentenceTransformer
 
+        started = time.perf_counter()
         model = SentenceTransformer(MODEL_NAME)
         model.max_seq_length = MAX_SEQUENCE_LENGTH
         _model = model
+        _model_load_ms = (time.perf_counter() - started) * 1000.0
+    else:
+        _model_load_ms = None
     return _model
 
 

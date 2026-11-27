@@ -29,7 +29,10 @@ def _client_error(code: str = "InternalServerError") -> ClientError:
 class ConversationHistoryTests(unittest.TestCase):
     @patch("app.services.service.chat_agent.get_messages")
     @patch("app.services.service.list_visible_messages")
-    @patch("app.services.service._get_conversation_item", return_value={"thread_id": "t-1"})
+    @patch(
+        "app.services.service._get_conversation_item",
+        return_value={"thread_id": "t-1", "user_id": "john"},
+    )
     def test_prefers_shared_transcript(self, _item, mock_transcript, mock_chat):
         mock_transcript.return_value = [
             {"role": "user", "text": "coverage?"},
@@ -42,7 +45,10 @@ class ConversationHistoryTests(unittest.TestCase):
 
     @patch("app.services.service.chat_agent.get_messages", return_value=[])
     @patch("app.services.service.list_visible_messages", return_value=[])
-    @patch("app.services.service._get_conversation_item", return_value={"thread_id": "t-1"})
+    @patch(
+        "app.services.service._get_conversation_item",
+        return_value={"thread_id": "t-1", "user_id": "john"},
+    )
     def test_falls_back_to_chat_checkpoints(self, _item, _transcript, mock_chat):
         from langchain_core.messages import HumanMessage
 
@@ -67,7 +73,9 @@ class DeleteConversationTests(unittest.TestCase):
     def test_delete_conversation_removes_registry_and_checkpoints(
         self, mock_table, mock_delete_thread, mock_rag_delete, mock_po_delete, mock_transcript, _protected
     ):
-        mock_table.get_item.return_value = {"Item": {"thread_id": "t-1"}}
+        mock_table.get_item.return_value = {
+            "Item": {"thread_id": "t-1", "user_id": "john"}
+        }
 
         with identity.use_user(JOHN):
             delete_conversation("t-1")
@@ -119,7 +127,9 @@ class DeleteConversationTests(unittest.TestCase):
     def test_delete_conversation_checkpoint_failure(
         self, mock_table, mock_delete_thread, mock_rag_delete, mock_po_delete, mock_transcript, _protected
     ):
-        mock_table.get_item.return_value = {"Item": {"thread_id": "t-1"}}
+        mock_table.get_item.return_value = {
+            "Item": {"thread_id": "t-1", "user_id": "john"}
+        }
         mock_delete_thread.side_effect = _client_error()
 
         with self.assertRaises(ConversationDeleteError):

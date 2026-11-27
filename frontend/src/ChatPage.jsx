@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import VoiceChat from './components/VoiceChat.jsx'
 import { useCurrentUser } from './CurrentUserContext.jsx'
 import HomeLink from './HomeLink.jsx'
 import UserSelector from './UserSelector.jsx'
@@ -52,6 +53,7 @@ function ChatPage() {
   const [pendingDelete, setPendingDelete] = useState(null)
   const [deleting, setDeleting] = useState(false)
   const abortRef = useRef(null)
+  const [mode, setMode] = useState('text')
   const { userId } = useCurrentUser()
 
   function conversationsUrl(threadId) {
@@ -95,6 +97,30 @@ function ChatPage() {
     setMessages([])
     setQuestion('')
     setLoading(false)
+  }
+
+  function handleVoiceTurn({ question: spoken, answer }) {
+    if (!spoken || !answer) {
+      return
+    }
+    setMessages((current) => {
+      const last = current[current.length - 1]
+      const prev = current[current.length - 2]
+      if (
+        last?.role === 'assistant' &&
+        last.text === answer &&
+        prev?.role === 'user' &&
+        prev.text === spoken
+      ) {
+        return current
+      }
+      return [
+        ...current,
+        { role: 'user', text: spoken },
+        { role: 'assistant', text: answer },
+      ]
+    })
+    loadConversations()
   }
 
   function openDeleteConversation(event, selectedId) {
@@ -383,6 +409,23 @@ function ChatPage() {
           </div>
           <h1>Hello Agent</h1>
           <p>Ask a question. The Python LangGraph API will reply.</p>
+          <div className="mode-toggle" role="group" aria-label="Chat mode">
+            <button
+              type="button"
+              className={mode === 'text' ? 'mode-btn active' : 'mode-btn'}
+              onClick={() => setMode('text')}
+            >
+              Text
+            </button>
+            <button
+              type="button"
+              className={mode === 'voice' ? 'mode-btn active' : 'mode-btn'}
+              onClick={() => setMode('voice')}
+              disabled={loading || deleting}
+            >
+              Voice
+            </button>
+          </div>
         </header>
 
         <section className="chat-messages" aria-live="polite">
@@ -412,6 +455,16 @@ function ChatPage() {
           )}
         </section>
 
+        {mode === 'voice' && (
+          <VoiceChat
+            key={threadId}
+            enabled={mode === 'voice'}
+            threadId={threadId}
+            userId={userId}
+            onTurn={handleVoiceTurn}
+          />
+        )}
+
         <form
           className="chat-form"
           onSubmit={(event) => {
@@ -425,10 +478,10 @@ function ChatPage() {
             onChange={(event) => setQuestion(event.target.value)}
             onKeyDown={handleKeyDown}
             placeholder="Ask a question..."
-            disabled={loading || deleting}
+            disabled={loading || deleting || mode === 'voice'}
             aria-label="Question"
           />
-          <button type="submit" disabled={loading || deleting}>
+          <button type="submit" disabled={loading || deleting || mode === 'voice'}>
             Send
           </button>
         </form>

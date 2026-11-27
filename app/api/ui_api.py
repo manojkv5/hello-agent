@@ -2,6 +2,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from app import identity
+from app.security.conversation_access import ThreadAccessDenied
 from app.services.service import (
     ConversationDeleteError,
     ConversationNotFound,
@@ -150,7 +151,7 @@ def conversation(thread_id: str, user_id: str) -> dict:
     with identity.use_user(_require_user(user_id)):
         try:
             messages = get_conversation_messages(thread_id)
-        except ConversationNotFound:
+        except (ConversationNotFound, ThreadAccessDenied):
             raise HTTPException(status_code=404, detail="Conversation not found")
     return {"thread_id": thread_id, "messages": messages}
 
@@ -160,7 +161,7 @@ def remove_conversation(thread_id: str, user_id: str) -> dict:
     with identity.use_user(_require_user(user_id)):
         try:
             delete_conversation(thread_id)
-        except ConversationNotFound:
+        except (ConversationNotFound, ThreadAccessDenied):
             raise HTTPException(status_code=404, detail="Conversation not found")
         except ConversationProtected:
             raise HTTPException(

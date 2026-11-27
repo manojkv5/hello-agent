@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 import logging
 import time
+import uuid
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
@@ -63,6 +64,8 @@ def log_metric(event: str, log: logging.Logger | None = None, **fields) -> None:
         metrics.cache_status = str(fields.get("status") or "")
         metrics.skipped_retrieval = bool(fields.get("skipped_retrieval"))
         metrics.skipped_llm_generation = bool(fields.get("skipped_llm_generation"))
+    if metrics is not None and event == "judge":
+        record_answer_quality(str(fields.get("final_judge_decision") or ""))
     title = SECTION_TITLES.get(event, event)
     lines = ["", title, DASH]
     for key, value in fields.items():
@@ -96,6 +99,8 @@ class ChatRequestMetrics:
     rewritten_query: str = ""
     search_queries: list[str] = field(default_factory=list)
     llm_chunks: list[dict] = field(default_factory=list)
+    answer_quality: str = "NOT_EVALUATED"
+    kb_search_calls: int = 0
 
 
 _current: contextvars.ContextVar[ChatRequestMetrics | None] = contextvars.ContextVar(
@@ -105,9 +110,9 @@ _current: contextvars.ContextVar[ChatRequestMetrics | None] = contextvars.Contex
 
 
 def start_chat_metrics(request_id: str | None = None) -> ChatRequestMetrics:
-    metrics = ChatRequestMetrics(request_id=request_id)
+    metrics = ChatRequestMetrics(request_id=request_id or uuid.uuid4().hex[:12])
     _current.set(metrics)
-    log_request_start(request_id)
+    log_request_start(metrics.request_id)
     return metrics
 
 
@@ -117,6 +122,24 @@ def current() -> ChatRequestMetrics | None:
 
 def reset_chat_metrics() -> None:
     _current.set(None)
+
+
+def record_answer_quality(decision: str) -> None:
+    metrics = current()
+    if metrics is None:
+        return
+    value = str(decision or "").strip().upper()
+    if value in {"PASS", "FAIL"}:
+        metrics.answer_quality = value
+    elif value == "RETRY":
+        metrics.answer_quality = "NOT_EVALUATED"
+
+
+def record_kb_search() -> None:
+    metrics = current()
+    if metrics is None:
+        return
+    metrics.kb_search_calls += 1
 
 
 def record_question(question: str) -> None:
@@ -328,15 +351,21 @@ def log_llm_metrics() -> None:
 
 def log_request_metrics(total_ms: float) -> None:
     metrics = current()
-    lines = ["", "REQUEST SUMMARY", BAR]
-    if metrics and metrics.request_id:
-        lines.append(f"request_id: {metrics.request_id}")
+    extra_rows: list[tuple[str, str]] = []
     if metrics and metrics.cache_status:
-        lines.append(f"cache: {metrics.cache_status}")
+        extra_rows.append(("Cache", metrics.cache_status))
         if metrics.skipped_retrieval:
-            lines.append("retrieval: skipped")
+            extra_rows.append(("Retrieval", "skipped"))
         if metrics.skipped_llm_generation:
-            lines.append("answer_generation: skipped")
-    lines.append(f"total_ms: {_fmt('total_ms', total_ms)}")
-    _emit(None, lines)
+            extra_rows.append(("Answer generation", "skipped"))
+    from app.security.console_log_formatter import finish_console_report
+
+    finish_console_report(
+        total_ms=total_ms,
+        llm_calls=metrics.llm_calls if metrics else None,
+        extra_rows=extra_rows or None,
+        request_id=metrics.request_id if metrics else None,
+        answer_quality=metrics.answer_quality if metrics else "NOT_EVALUATED",
+        kb_search_calls=metrics.kb_search_calls if metrics else 0,
+    )
     reset_chat_metrics()

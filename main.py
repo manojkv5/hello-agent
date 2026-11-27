@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.agent_api import router as agent_router
 from app.api.ui_api import router as ui_router
+from app.api.voice_routes_api import router as voice_router
 from app.services.service import initialize
 
 
@@ -26,3 +27,4 @@ app.add_middleware(
 
 app.include_router(agent_router)
 app.include_router(ui_router)
+app.include_router(voice_router)

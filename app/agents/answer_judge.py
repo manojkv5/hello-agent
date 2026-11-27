@@ -100,10 +100,13 @@ _UNAVAILABLE_TERMS = (
     "no amount",
 )
 
+# Money: optional cents as ". 52" or OCR space-cents " 52" (no decimal point).
+# Cap money fractional digits at 2 so "1984.5212-month" does not become 1984.5212.
+_MONEY_CENTS = r"(?:\s*\.\s*\d{1,2}|\s+\d{2}\b)"
 _NUMERIC_TOKEN = re.compile(
-    r"\$\s*\d{1,3}(?:[,\s]+\d{3})+(?:\s*\.\s*\d+)?|"
-    r"\$\s*\d+(?:\s*\.\s*\d+)?|"
-    r"\d{1,3}(?:[,\s]+\d{3})+(?:\s*\.\s*\d+)?|"
+    rf"\$\s*\d{{1,3}}(?:[,\s]+\d{{3}})+(?:{_MONEY_CENTS})?|"
+    rf"\$\s*\d+(?:{_MONEY_CENTS})?|"
+    rf"\d{{1,3}}(?:[,\s]+\d{{3}})+(?:{_MONEY_CENTS})?|"
     r"\d+(?:\.\d+)?\s*%|"
     r"\d{1,2}\s*/\s*\d{1,2}\s*/\s*\d{2,4}|"
     r"\d+\s*\.\s*\d+"
@@ -303,6 +306,40 @@ def answer_reports_missing(answer: str) -> bool:
     return any(term in text for term in _UNAVAILABLE_TERMS)
 
 
+def _money_decimal(token: str) -> Decimal | None:
+    """Parse a currency token. OCR often stores $219.78 as '$ 219 78' or '$ 1, 984. 5212'."""
+    raw = (token or "").strip()
+    if not raw:
+        return None
+    if re.search(r"\.", raw):
+        collapsed = re.sub(r"[^\d.]", "", re.sub(r"\s+", "", raw))
+        if collapsed.count(".") != 1:
+            return None
+        whole, frac = collapsed.split(".", 1)
+        frac = re.sub(r"\D", "", frac)[:2]
+        if not whole or whole == "":
+            return None
+        try:
+            return Decimal(f"{whole}.{frac or '0'}")
+        except InvalidOperation:
+            return None
+    if re.search(r"\d\s+\d{2}\b", raw):
+        digits = re.sub(r"[^\d]", "", raw)
+        if len(digits) < 3:
+            return None
+        try:
+            return Decimal(f"{digits[:-2]}.{digits[-2:]}")
+        except InvalidOperation:
+            return None
+    digits = re.sub(r"[^\d]", "", raw)
+    if not digits:
+        return None
+    try:
+        return Decimal(digits)
+    except InvalidOperation:
+        return None
+
+
 def _numeric_match_key(token: str) -> tuple | None:
     """Comparable key for a numeric token. Money uses Decimal so 79.6 == 79.60 != 7960."""
     raw = (token or "").strip().lower()
@@ -312,6 +349,9 @@ def _numeric_match_key(token: str) -> tuple | None:
         return ("pct", re.sub(r"\s+", "", raw))
     if raw.count("/") >= 2:
         return ("date", re.sub(r"\s+", "", raw))
+    if "$" in raw or re.search(r"\d[,\s]+\d{3}", raw):
+        value = _money_decimal(raw)
+        return ("dec", value) if value is not None else None
     digits = re.sub(r"[^\d.]", "", raw)
     if not digits or digits.count(".") > 1 or digits in {".", ""}:
         return None
@@ -319,6 +359,15 @@ def _numeric_match_key(token: str) -> tuple | None:
         return ("dec", Decimal(digits))
     except InvalidOperation:
         return None
+
+
+def evidence_chunk_indices(chunks: list) -> list:
+    """chunk_index values in the evidence list used by the judge and numeric gate."""
+    indexes = []
+    for item in chunks or []:
+        if isinstance(item, dict):
+            indexes.append(item.get("chunk_index"))
+    return indexes
 
 
 def numeric_tokens(text: str) -> list[str]:
@@ -557,7 +606,7 @@ async def judge_answer(
         )
     verdict.reason = verdict.reason or ""
     print(
-        f"answer judge decision={verdict.decision} reason={verdict.reason} "
+        f"answer judge llm_decision={verdict.decision} reason={verdict.reason} "
         f"latency_ms={elapsed_ms(started):.1f}",
         flush=True,
     )
@@ -577,12 +626,16 @@ async def run_answer_judge(state: dict) -> dict:
         state.get("cross_encoder_ranked") or state.get("rrf_candidates") or [],
         chunks,
     )
+    evidence_indexes = evidence_chunk_indices(chunks)
+    # Retry LLM judge and the deterministic numeric gate share this same list.
     verdict = await judge_answer(
         question,
         answer,
         chunks,
         unused_candidates_available=unused_count > 0 and retry_count < MAX_RETRIES,
     )
+    llm_decision = verdict.decision
+    missing_numeric = unsupported_numeric_claims(answer, chunks)
     verdict = apply_completeness_gate(
         verdict,
         question=question,
@@ -592,6 +645,13 @@ async def run_answer_judge(state: dict) -> dict:
         unused_count=unused_count,
     )
     decision = apply_retry_limit(verdict.decision, retry_count)
+    print(
+        f"answer judge llm_decision={llm_decision} "
+        f"numeric_unsupported={missing_numeric or []} "
+        f"evidence_chunk_indices={evidence_indexes} "
+        f"decision={decision}",
+        flush=True,
+    )
     if decision != verdict.decision:
         logger.info(
             "answer judge retry denied retry_count=%s original=%s",
@@ -617,6 +677,10 @@ async def run_answer_judge(state: dict) -> dict:
         recovery_requested=decision == "RETRY",
         unused_candidates=unused_count,
         retry_count=retry_count,
+        llm_judge_decision=llm_decision,
+        numeric_unsupported=missing_numeric or [],
+        evidence_chunk_indices=evidence_indexes,
+        evidence_count=len(evidence_indexes),
         final_judge_decision=decision,
         reason=verdict.reason,
         latency_ms=elapsed_ms(started),

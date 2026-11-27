@@ -5,6 +5,11 @@ import boto3
 from boto3.dynamodb.conditions import Key
 from app import identity
 from app.agents import chat_agent, purchase_order_agent, rag_agent, supervisor_agent
+from app.security.conversation_access import (
+    ThreadAccessDenied,
+    normalize_user_id,
+    require_owned_thread,
+)
 from app.memory.memory_service import apply_explicit_memory
 from app.persistence.conversation_transcript import append_turn, list_visible_messages
 from app.workflows import approval_workflow
@@ -33,11 +38,24 @@ def _utc_now() -> str:
 
 
 def _registry_user_id() -> str:
-    return identity.get_current_user()["user_id"]
+    """Current identity user_id only. Never falls back to legacy local-user."""
+    try:
+        user = identity.get_current_user()
+    except RuntimeError as exc:
+        raise ThreadAccessDenied("Conversation access denied.") from exc
+    user_id = normalize_user_id((user or {}).get("user_id"))
+    if not user_id:
+        raise ThreadAccessDenied("Conversation access denied.")
+    return user_id
 
 
 def _user_pk(user_id: str | None = None) -> str:
-    return f"USER#{user_id or _registry_user_id()}"
+    if user_id is not None:
+        resolved = normalize_user_id(user_id)
+        if not resolved:
+            raise ThreadAccessDenied("Conversation access denied.")
+        return f"USER#{resolved}"
+    return f"USER#{_registry_user_id()}"
 
 
 def _conversation_sk(thread_id: str) -> str:
@@ -115,13 +133,18 @@ async def initialize() -> None:
 
 
 async def ask_agent(question: str, thread_id: str, user: dict) -> str:
-    with identity.use_user(user):
+    with identity.use_user(user), identity.use_thread(thread_id):
         _save_conversation_metadata(question, thread_id)
         memory_reply = apply_explicit_memory(question)
         if memory_reply:
             append_turn(thread_id, question, memory_reply, source="memory")
             return {"answer": memory_reply, "cache_hit": False}
         return await supervisor_agent.ask(question, thread_id)
+
+
+def record_conversation_activity(question: str, thread_id: str) -> None:
+    """Update the conversation registry. Voice uses this without the supervisor."""
+    _save_conversation_metadata(question, thread_id)
 
 
 def _answer_text(result) -> str:
@@ -132,7 +155,7 @@ def _answer_text(result) -> str:
 
 async def stream_chat_turn(question: str, thread_id: str, user: dict):
     """SSE event dicts. Chat uses LangGraph astream; RAG/PO reuse ask() as one token."""
-    with identity.use_user(user):
+    with identity.use_user(user), identity.use_thread(thread_id):
         _save_conversation_metadata(question, thread_id)
         try:
             memory_reply = apply_explicit_memory(question)
@@ -155,6 +178,12 @@ async def stream_chat_turn(question: str, thread_id: str, user: dict):
                 result = await purchase_order_agent.ask(question, thread_id)
                 yield {"type": "token", "text": _answer_text(result), "thread_id": thread_id}
             yield {"type": "complete", "thread_id": thread_id}
+        except ThreadAccessDenied:
+            yield {
+                "type": "error",
+                "message": "Conversation access denied.",
+                "thread_id": thread_id,
+            }
         except Exception:
             logger.exception("chat stream failed")
             yield {
@@ -187,8 +216,10 @@ def list_conversations() -> list[dict]:
 
 
 def get_conversation_messages(thread_id: str) -> list[dict]:
-    if _get_conversation_item(thread_id) is None:
-        raise ConversationNotFound(thread_id)
+    try:
+        require_owned_thread(thread_id)
+    except ThreadAccessDenied as exc:
+        raise ConversationNotFound(thread_id) from exc
 
     transcript = list_visible_messages(thread_id)
     if transcript:

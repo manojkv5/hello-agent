@@ -13,6 +13,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk
 
 from app.api import agent_api
 from app.agents import chat_agent
+from app.security.tool_permissions import empty_profile
 from app.services.service import stream_chat_turn
 
 JOHN = {"user_id": "john", "full_name": "John", "role": "EMPLOYEE"}
@@ -63,7 +64,9 @@ class ChatAgentStreamTests(unittest.IsolatedAsyncioTestCase):
                 )
 
         graph = Graph()
-        with patch.object(chat_agent, "_require_graph", return_value=graph), patch.object(
+        with patch.object(chat_agent, "require_owned_thread"), patch.object(
+            chat_agent, "resolve_permission_profile", return_value=empty_profile()
+        ), patch.object(chat_agent, "_require_graph", return_value=graph), patch.object(
             chat_agent, "append_turn"
         ) as mock_append:
             chunks = [
@@ -87,7 +90,9 @@ class ChatAgentStreamTests(unittest.IsolatedAsyncioTestCase):
                     values={"messages": [AIMessage(content="Hello there.")]}
                 )
 
-        with patch.object(chat_agent, "_require_graph", return_value=Graph()), patch.object(
+        with patch.object(chat_agent, "require_owned_thread"), patch.object(
+            chat_agent, "resolve_permission_profile", return_value=empty_profile()
+        ), patch.object(chat_agent, "_require_graph", return_value=Graph()), patch.object(
             chat_agent, "append_turn"
         ):
             chunks = [text async for text in chat_agent.stream_ask("Hi", THREAD)]

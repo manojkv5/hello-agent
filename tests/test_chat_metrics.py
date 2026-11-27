@@ -10,10 +10,13 @@ from app.observability.chat_metrics import (
     log_llm_context,
     log_llm_metrics,
     log_metric,
+    record_answer_quality,
     record_hybrid,
+    record_kb_search,
     record_llm_call,
     record_llm_context,
     record_question,
+    reset_chat_metrics,
     start_chat_metrics,
 )
 
@@ -90,6 +93,21 @@ class ChatMetricsTests(unittest.TestCase):
         self.assertIn("rewritten_query: personal property coverage limit", joined)
         self.assertIn("chunks_sent: 1", joined)
         self.assertIn("personal property $ 595, 149 included", joined)
+
+    def test_judge_metric_records_answer_quality_and_kb_search_count(self):
+        start_chat_metrics()
+        try:
+            record_kb_search()
+            log_metric("judge", final_judge_decision="FAIL")
+            from app.observability.chat_metrics import current
+
+            metrics = current()
+            self.assertEqual(metrics.answer_quality, "FAIL")
+            self.assertEqual(metrics.kb_search_calls, 1)
+            record_answer_quality("PASS")
+            self.assertEqual(current().answer_quality, "PASS")
+        finally:
+            reset_chat_metrics()
 
 
 if __name__ == "__main__":

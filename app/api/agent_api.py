@@ -12,6 +12,7 @@ from app.observability.chat_metrics import (
     record_question,
     start_chat_metrics,
 )
+from app.security.conversation_access import ThreadAccessDenied
 from app.services.service import ask_agent, stream_chat_turn
 from app.services.user_service import UserInactive, UserNotFound, get_active_user
 
@@ -46,6 +47,10 @@ async def chat(request: ChatRequest) -> dict:
             "role": user["role"],
             "cache_hit": cache_hit,
         }
+    except ThreadAccessDenied:
+        raise HTTPException(
+            status_code=403, detail="Conversation access denied."
+        )
     finally:
         log_llm_metrics()
         log_request_metrics(elapsed_ms(started))

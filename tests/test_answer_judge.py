@@ -29,7 +29,12 @@ from app.agents.answer_judge import (
     unsupported_numeric_claims,
 )
 from app.agents.document_retrieval import build_document_answer_messages
-from app.agents.evidence_recovery import recover_evidence, select_additional_chunks
+from app.agents.evidence_recovery import (
+    recover_evidence,
+    recovery_observability,
+    select_additional_chunks,
+    select_additional_chunks_with_ranks,
+)
 
 
 def _chunk(index, content=None):
@@ -458,6 +463,30 @@ class RecoveryAndCacheTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(missing, [])
 
+    def test_ocr_space_cents_and_glued_fraction_match_reported_amounts(self):
+        evidence = (
+            "your auto coverage - all vehicles $ 219 78 * down payment $ 219 75 "
+            "* / per month monthly pay $ 1, 226 60 * / 6 months full pay "
+            "easy pay $ 1, 984 52 * / 1 year full pay "
+            "estimated total $ 1, 984. 5212 - month premium"
+        )
+        missing = unsupported_numeric_claims(
+            "Premiums are $1,984.52, $219.75, $219.78, and $1,226.60.",
+            [_chunk(1, evidence)],
+        )
+        self.assertEqual(missing, [])
+
+    def test_ocr_space_cents_do_not_support_invented_or_concatenated_amounts(self):
+        evidence = "easy pay $ 1, 984 52 * / 1 year down payment $ 219 75"
+        self.assertEqual(
+            unsupported_numeric_claims("The premium is $9,999.99.", [_chunk(1, evidence)]),
+            ["$9,999.99"],
+        )
+        self.assertEqual(
+            unsupported_numeric_claims("The premium is $198452.", [_chunk(1, evidence)]),
+            ["$198452"],
+        )
+
     def test_thousands_grouped_amounts_still_match(self):
         self.assertIn("$500,000", numeric_tokens("limit is $500,000"))
         missing = unsupported_numeric_claims(
@@ -799,6 +828,62 @@ class RecoveryAndCacheTests(unittest.IsolatedAsyncioTestCase):
         for item in extra:
             self.assertNotIn((item["source"], item["chunk_index"]), used_keys)
         self.assertLessEqual(len(extra), 8)
+
+    async def test_retry_llm_pass_uses_same_expanded_evidence_as_numeric_gate(self):
+        ocr = (
+            "all vehicles $ 219 78 * down payment $ 219 75 * / per month "
+            "monthly pay $ 1, 226 60 * easy pay $ 1, 984 52 "
+            "estimated total $ 1, 984. 5212 - month premium"
+        )
+        original = [_chunk(index) for index in (2, 6, 3, 11, 5)]
+        recovered = [_chunk(1, ocr), _chunk(8, ocr)]
+        combined = [*original, *recovered]
+        with patch(
+            "app.agents.answer_judge.judge_answer",
+            new=AsyncMock(
+                return_value=parse_verdict(
+                    '{"decision":"PASS","reason":"amounts are in recovered passages",'
+                    '"factual_correctness":true,"required_information_complete":true,'
+                    '"answers_the_question":true,"missing_information":""}'
+                )
+            ),
+        ) as mock_judge:
+            result = await run_answer_judge(
+                {
+                    "messages": [
+                        HumanMessage(content="what is premium cost for my insurance quote"),
+                        AIMessage(
+                            content=(
+                                "Auto monthly is $219.75, down payment $219.78, "
+                                "six-month $1,226.60, homeowners $1,984.52."
+                            )
+                        ),
+                    ],
+                    "evidence_chunks": combined,
+                    "cross_encoder_ranked": combined,
+                    "judge_retry_count": 1,
+                }
+            )
+        self.assertEqual(mock_judge.await_args.args[2], combined)
+        self.assertEqual(result["judge_decision"], "PASS")
+        self.assertTrue(result["judge_validated"])
+
+    def test_watch_chunk_7_beyond_recovery_limit_is_reported(self):
+        ranked = [_chunk(200 + rank, f"rank {rank}") for rank in range(1, 21)]
+        ranked[13]["chunk_index"] = 7
+        ranked[13]["content"] = "family liability protection $ 500, 000"
+        used = ranked[:5]
+        extra, ranks = select_additional_chunks_with_ranks(ranked, used)
+        observed = recovery_observability(ranked, used, extra, ranks)
+        self.assertNotIn(7, observed["recovered_chunk_indices"])
+        self.assertEqual(observed["original_chunk_indices"], [201, 202, 203, 204, 205])
+        self.assertEqual(observed["watch_status"], "beyond_recovery_limit")
+        self.assertIn("ce_rank=14", observed["watch_reason"])
+        self.assertIn("chunk_index=7", observed["watch_reason"])
+        self.assertEqual(
+            observed["final_evidence_chunk_indices"],
+            observed["original_chunk_indices"] + observed["recovered_chunk_indices"],
+        )
 
     def test_recovery_excludes_already_used_chunks(self):
         ranked = [_chunk(index) for index in range(1, 16)]

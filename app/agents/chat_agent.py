@@ -1,6 +1,7 @@
 import json
 import logging
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -14,6 +15,23 @@ from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph_checkpoint_aws import DynamoDBSaver
 
 from app.memory.memory_retriever import CHAT_CATEGORIES, prompt_prefix
+from app.security.conversation_access import (
+    ThreadAccessDenied,
+    require_owned_thread,
+)
+from app.security.auth_logging import log_auth_event, profile_id
+from app.security.tool_permissions import (
+    PermissionProfile,
+    UnauthorizedToolError,
+    active_profile,
+    enforce_tool_calls,
+    filter_tools,
+    guard_tool,
+    register_initialized_tools,
+    reset_request_profile,
+    resolve_permission_profile,
+    use_request_profile,
+)
 from app.observability.chat_metrics import elapsed_ms, record_llm_call
 from app.persistence.conversation_transcript import (
     append_turn,
@@ -35,6 +53,9 @@ _checkpointer = DynamoDBSaver(
     region_name="us-east-1",
 )
 _graph = None
+_tool_catalog: list = []
+_graphs: dict[tuple[bool, frozenset[tuple[str, str]]], object] = {}
+_graphs_lock = threading.Lock()
 _TOOL_HINT = SystemMessage(
     content=(
         "You have tools add, multiply, subtract, and divide. "
@@ -98,7 +119,10 @@ def _print_trace(messages: list) -> None:
     print(f"Summary: {llm_calls} LLM call(s), {tool_calls} tool call(s)\n")
 
 
-def _require_graph():
+def _require_graph(profile: PermissionProfile | None = None):
+    resolved = profile if profile is not None else resolve_permission_profile()
+    if _tool_catalog or _graphs:
+        return _graph_for_profile(resolved)
     if _graph is None:
         raise AgentNotInitialized(
             "The agent has not been initialized. Call initialize() before asking questions."
@@ -106,8 +130,68 @@ def _require_graph():
     return _graph
 
 
-def _build_graph(tools: list):
+def _checkpoint_graph(profile: PermissionProfile | None = None):
+    if _tool_catalog or _graphs:
+        return _graph_for_profile(profile or resolve_permission_profile())
+    return _graph
+
+
+def _log_graph_profile(profile: PermissionProfile, cache_status: str, bound_names) -> None:
+    bound = ",".join(sorted(str(name) for name in bound_names if name)) or "-"
+    log_auth_event(
+        "GRAPH_PROFILE",
+        user_id=profile.user_id,
+        permission_profile=profile_id(profile.tools),
+        graph_cache=cache_status,
+        bound_tools=bound,
+    )
+
+
+def _graph_for_profile(profile: PermissionProfile):
+    cache_key = profile.cache_key()
+    cached = _graphs.get(cache_key)
+    if cached is not None:
+        _log_graph_profile(profile, "HIT", profile.names)
+        return cached
+    with _graphs_lock:
+        cached = _graphs.get(cache_key)
+        if cached is not None:
+            _log_graph_profile(profile, "HIT", profile.names)
+            return cached
+        permitted = filter_tools(_tool_catalog, profile=profile)
+        guarded = [guard_tool(tool, profile) for tool in permitted]
+        graph = _build_graph(guarded, profile)
+        _graphs[cache_key] = graph
+        bound_names = [getattr(tool, "name", "") for tool in guarded]
+        _log_graph_profile(profile, "MISS", bound_names)
+        print(  # TRACE ONLY
+            "Bound tools for permission profile:",
+            sorted(profile.names),
+        )
+        return graph
+
+
+def _allowed_tools_message(tool_names: frozenset[str]) -> SystemMessage:
+    names = sorted(name for name in tool_names if name)
+    allowed = ", ".join(names) if names else "none"
+    return SystemMessage(
+        content=(
+            f"You may only call these tools: {allowed}. "
+            "Do not call any other tool."
+        )
+    )
+
+
+def _thread_config(thread_id: str) -> dict:
+    require_owned_thread(thread_id)
+    return {"configurable": {"thread_id": thread_id}}
+
+
+def _build_graph(tools: list, profile: PermissionProfile):
     llm_with_tools = _llm.bind_tools(tools)
+    tool_node = ToolNode(tools)
+    bound_names = frozenset(getattr(tool, "name", "") for tool in tools)
+    allowed_message = _allowed_tools_message(bound_names)
 
     async def chatbot(state: MessagesState, config: RunnableConfig) -> dict:
         started = time.perf_counter()
@@ -116,7 +200,12 @@ def _build_graph(tools: list):
             thread_id,
             state.get("messages") or [],
         )
-        prompt = [*prompt_prefix(_TOOL_HINT, CHAT_CATEGORIES), *extra, *state["messages"]]
+        prompt = [
+            *prompt_prefix(_TOOL_HINT, CHAT_CATEGORIES),
+            allowed_message,
+            *extra,
+            *state["messages"],
+        ]
         response = None
         async for chunk in llm_with_tools.astream(prompt):
             response = chunk if response is None else response + chunk
@@ -125,9 +214,30 @@ def _build_graph(tools: list):
         record_llm_call(response, elapsed_ms(started), role="generation")
         return {"messages": [response]}
 
+    async def authorized_tools(state: MessagesState, config: RunnableConfig) -> dict:
+        last = (state.get("messages") or [None])[-1]
+        calls = getattr(last, "tool_calls", None) or []
+        request_profile = active_profile(profile)
+        enforce_tool_calls(calls, request_profile)
+        for call in calls:
+            name = call.get("name") if isinstance(call, dict) else getattr(call, "name", "")
+            if name not in bound_names:
+                log_auth_event(
+                    "TOOL_AUTH_DENIED",
+                    logging.WARNING,
+                    user_id=request_profile.user_id,
+                    role=request_profile.role,
+                    tool_name=name or "-",
+                    source="-",
+                    decision="DENY",
+                    reason="tool_not_bound",
+                )
+                raise UnauthorizedToolError("This action is not allowed.")
+        return await tool_node.ainvoke(state, config)
+
     graph_builder = StateGraph(MessagesState)
     graph_builder.add_node("chatbot", chatbot)
-    graph_builder.add_node("tools", ToolNode(tools))
+    graph_builder.add_node("tools", authorized_tools)
     graph_builder.add_edge(START, "chatbot")
     graph_builder.add_conditional_edges("chatbot", tools_condition)
     graph_builder.add_edge("tools", "chatbot")
@@ -148,16 +258,25 @@ async def _load_mcp_math_tools() -> list:
     return await client.get_tools()
 
 
+def register_tool_catalog(local_tools: list, mcp_tools: list | None = None) -> None:
+    """Keep the full tool catalog and actual LOCAL/MCP source metadata."""
+    global _graph, _tool_catalog, _graphs
+    mcp_tools = list(mcp_tools or [])
+    local_tools = list(local_tools or [])
+    register_initialized_tools(local_tools, mcp_tools)
+    _tool_catalog = [*local_tools, *mcp_tools]
+    _graphs = {}
+    _graph = None
+
+
 async def initialize() -> None:
-    """Load local and MCP tools, then compile the LangGraph chat agent."""
-    global _graph
+    """Load local and MCP tools. Permission graphs are compiled per request profile."""
     mcp_tools = await _load_mcp_math_tools()
-    all_tools = [*_LOCAL_TOOLS, *mcp_tools]
     print(  # TRACE ONLY
-        "Bound tools:",
-        [getattr(tool, "name", tool) for tool in all_tools],
+        "Available tools:",
+        [getattr(tool, "name", tool) for tool in [*_LOCAL_TOOLS, *mcp_tools]],
     )
-    _graph = _build_graph(all_tools)
+    register_tool_catalog(_LOCAL_TOOLS, mcp_tools)
 
 
 def _raw_message_text(message) -> str:
@@ -176,10 +295,12 @@ def _message_text(message) -> str:
 
 def append_visible_turn(thread_id: str, question: str, answer: str) -> None:
     """Append a user/assistant pair for UI history (used by RAG cache/answer turns)."""
-    if _graph is None or not question or not answer:
+    graph = _checkpoint_graph()
+    if graph is None or not question or not answer:
         return
     try:
-        _graph.update_state(
+        require_owned_thread(thread_id)
+        graph.update_state(
             {"configurable": {"thread_id": thread_id}},
             {
                 "messages": [
@@ -209,39 +330,82 @@ def _unpack_messages_chunk(item):
     return item, {}
 
 
+def _log_request_complete(
+    profile: PermissionProfile | None,
+    thread_id: str,
+    started: float,
+    success: bool,
+) -> None:
+    log_auth_event(
+        "REQUEST_COMPLETE",
+        user_id=profile.user_id if profile is not None else "-",
+        thread_id=thread_id,
+        result="success" if success else "failure",
+        duration_ms=round((time.perf_counter() - started) * 1000, 2),
+    )
+
+
 async def ask(question: str, thread_id: str) -> dict:
-    graph = _require_graph()
-    config = {"configurable": {"thread_id": thread_id}}
-    snapshot = graph.get_state(config)
-    prior_count = (
-        len(snapshot.values.get("messages", [])) if snapshot.values else 0
-    )
-    result = await graph.ainvoke(
-        {"messages": [{"role": "user", "content": question}]},
-        config,
-    )
-    return _persist_turn(question, thread_id, result, prior_count=prior_count)
+    started = time.perf_counter()
+    success = True
+    profile = None
+    profile_token = None
+    try:
+        profile = resolve_permission_profile()
+        profile_token = use_request_profile(profile)
+        graph = _require_graph(profile)
+        config = _thread_config(thread_id)
+        snapshot = graph.get_state(config)
+        prior_count = (
+            len(snapshot.values.get("messages", [])) if snapshot.values else 0
+        )
+        result = await graph.ainvoke(
+            {"messages": [{"role": "user", "content": question}]},
+            config,
+        )
+        return _persist_turn(question, thread_id, result, prior_count=prior_count)
+    except Exception:
+        success = False
+        raise
+    finally:
+        if profile_token is not None:
+            reset_request_profile(profile_token)
+        _log_request_complete(profile, thread_id, started, success)
 
 
 async def stream_ask(question: str, thread_id: str):
     """Yield visible assistant text from LangGraph messages streaming."""
-    graph = _require_graph()
-    config = {"configurable": {"thread_id": thread_id}}
-    snapshot = graph.get_state(config)
-    prior_count = (
-        len(snapshot.values.get("messages", [])) if snapshot.values else 0
-    )
-    async for item in graph.astream(
-        {"messages": [{"role": "user", "content": question}]},
-        config,
-        stream_mode="messages",
-    ):
-        message, _metadata = _unpack_messages_chunk(item)
-        text = _visible_assistant_text(message)
-        if text:
-            yield text
-    values = graph.get_state(config).values or {}
-    _persist_turn(question, thread_id, values, prior_count=prior_count)
+    started = time.perf_counter()
+    success = True
+    profile = None
+    profile_token = None
+    try:
+        profile = resolve_permission_profile()
+        profile_token = use_request_profile(profile)
+        graph = _require_graph(profile)
+        config = _thread_config(thread_id)
+        snapshot = graph.get_state(config)
+        prior_count = (
+            len(snapshot.values.get("messages", [])) if snapshot.values else 0
+        )
+        async for item in graph.astream(
+            {"messages": [{"role": "user", "content": question}]},
+            config,
+            stream_mode="messages",
+        ):
+            message, _metadata = _unpack_messages_chunk(item)
+            text = _visible_assistant_text(message)
+            if text:
+                yield text
+        values = graph.get_state(config).values or {}
+        _persist_turn(question, thread_id, values, prior_count=prior_count)
+    except Exception:
+        success = False
+        raise
+    finally:
+        if profile_token is not None:
+            reset_request_profile(profile_token)
+        _log_request_complete(profile, thread_id, started, success)
 
 
 def _persist_turn(
@@ -259,8 +423,9 @@ def _persist_turn(
 
 
 def get_messages(thread_id: str) -> list:
-    graph = _require_graph()
-    snapshot = graph.get_state({"configurable": {"thread_id": thread_id}})
+    profile = resolve_permission_profile()
+    graph = _require_graph(profile)
+    snapshot = graph.get_state(_thread_config(thread_id))
     if not snapshot.values:
         return []
     return snapshot.values.get("messages", [])
@@ -270,7 +435,7 @@ def recent_visible_text(thread_id: str, limit: int = 4) -> list[str]:
     lines = []
     try:
         messages = get_messages(thread_id)
-    except AgentNotInitialized:
+    except (AgentNotInitialized, ThreadAccessDenied):
         return []
     for message in reversed(messages or []):
         kind = getattr(message, "type", "")
@@ -291,4 +456,5 @@ def recent_visible_text(thread_id: str, limit: int = 4) -> list[str]:
 
 def delete_thread(thread_id: str) -> None:
     """Delete LangGraph checkpoints for a thread via DynamoDBSaver.delete_thread."""
+    require_owned_thread(thread_id)
     _checkpointer.delete_thread(thread_id)

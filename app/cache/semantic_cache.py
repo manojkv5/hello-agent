@@ -19,6 +19,7 @@ from app.services.rag.embedding_service import (
     EMBEDDING_DIMENSIONS,
     MODEL_NAME,
     embed_query,
+    last_model_load_ms,
 )
 
 logger = logging.getLogger(__name__)
@@ -294,12 +295,26 @@ def get_cached_response(
     """Return a cached RAG payload when cosine similarity exceeds the threshold."""
     text = (question or "").strip()
     started = time.perf_counter()
+    connection_ms = 0.0
+    embedding_ms = 0.0
+    scan_ms = 0.0
+    similarity_ms = 0.0
+    result_ms = 0.0
+    model_load_ms = None
+    entries_scanned = 0
 
     def _log_cache(*, status: str, similarity=None, skipped: bool, hit_count=None) -> None:
         fields = {
             "status": status,
             "similarity": similarity,
             "lookup_ms": elapsed_ms(started),
+            "connection_ms": connection_ms,
+            "embedding_ms": embedding_ms,
+            "embedding_model_load_ms": model_load_ms,
+            "scan_ms": scan_ms,
+            "similarity_ms": similarity_ms,
+            "result_ms": result_ms,
+            "entries_scanned": entries_scanned,
             "skipped_retrieval": skipped,
             "skipped_llm_generation": skipped,
         }
@@ -313,13 +328,21 @@ def get_cached_response(
     if not text:
         _log_cache(status="BYPASS", skipped=False)
         return None
+    connect_started = time.perf_counter()
     client = get_client()
+    connection_ms = elapsed_ms(connect_started)
     if client is None:
         _log_cache(status="BYPASS", skipped=False)
         return None
     try:
+        embed_started = time.perf_counter()
         query_embedding = embed_query(text)
+        embedding_ms = elapsed_ms(embed_started)
+        model_load_ms = last_model_load_ms()
+        scan_started = time.perf_counter()
         entries = _scan_entries(client, _cache_scope(knowledge_base))
+        scan_ms = elapsed_ms(scan_started)
+        entries_scanned = len(entries)
     except Exception as exc:
         logger.warning(
             "semantic cache bypass (lookup error=%s)",
@@ -335,6 +358,7 @@ def get_cached_response(
     best_score = -1.0
     best_key = None
     best_response = None
+    similarity_started = time.perf_counter()
     for key, entry in entries:
         if not _embeddings_compatible(entry):
             skipped_incompatible += 1
@@ -345,6 +369,8 @@ def get_cached_response(
             best_score = score
             best_key = key
             best_response = entry["response"]
+    similarity_ms = elapsed_ms(similarity_started)
+    result_started = time.perf_counter()
 
     if skipped_incompatible:
         logger.info(
@@ -353,10 +379,12 @@ def get_cached_response(
             _preview(text),
         )
     if best_response is None:
+        result_ms = elapsed_ms(result_started)
         _log_cache(status="MISS", similarity=None, skipped=False)
         record_lookup(client, hit=False)
         return None
     if best_score < cutoff:
+        result_ms = elapsed_ms(result_started)
         _log_cache(status="MISS", similarity=best_score, skipped=False)
         record_lookup(client, hit=False, similarity=best_score)
         return None
@@ -369,6 +397,7 @@ def get_cached_response(
                 hit_count_label = str(int(raw))
         except Exception:
             hit_count_label = "unknown"
+    result_ms = elapsed_ms(result_started)
     _log_cache(
         status="HIT",
         similarity=best_score,

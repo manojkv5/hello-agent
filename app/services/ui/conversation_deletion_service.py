@@ -6,6 +6,7 @@ from psycopg.rows import dict_row
 
 from app.db import get_connection
 from app.persistence import conversation_transcript
+from app.security.conversation_access import ThreadAccessDenied, require_owned_thread
 from app.services import service as conversation_registry
 from app.services.service import ConversationDeleteError, ConversationNotFound
 
@@ -91,8 +92,10 @@ def _delete_checkpoints_and_registry(thread_id: str) -> None:
 
 def delete_owned_conversation(thread_id: str) -> None:
     """Delete one conversation owned by the current registry user, if eligible."""
-    if conversation_registry._get_conversation_item(thread_id) is None:
-        raise ConversationNotFound(thread_id)
+    try:
+        require_owned_thread(thread_id)
+    except ThreadAccessDenied as exc:
+        raise ConversationNotFound(thread_id) from exc
     if is_protected_thread(thread_id):
         raise ConversationProtected(thread_id)
     _delete_checkpoints_and_registry(thread_id)
@@ -120,6 +123,10 @@ def delete_all_chat_history() -> dict:
             eligible.append(thread_id)
 
     for thread_id in eligible:
+        try:
+            require_owned_thread(thread_id)
+        except ThreadAccessDenied:
+            continue
         if conversation_registry._get_conversation_item(thread_id) is None:
             continue
         if is_protected_thread(thread_id):

@@ -7,6 +7,7 @@ from botocore.exceptions import ClientError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from app.security.conversation_access import ThreadAccessDenied
 from app.services.service import ConversationDeleteError, ConversationNotFound, USER_ID
 from app.services.ui.conversation_deletion_service import (
     PROTECTED_REASON,
@@ -39,6 +40,11 @@ class SafeChatHistoryDeletionTests(unittest.TestCase):
         )
         self.mock_delete_transcript = patcher.start()
         self.addCleanup(patcher.stop)
+        own = patch(
+            "app.services.ui.conversation_deletion_service.require_owned_thread"
+        )
+        own.start()
+        self.addCleanup(own.stop)
 
     @patch("app.services.ui.conversation_deletion_service.is_protected_thread", return_value=False)
     @patch("app.services.ui.conversation_deletion_service.conversation_registry")
@@ -328,9 +334,10 @@ class DeleteFailureTests(unittest.TestCase):
         self.mock_delete_transcript = patcher.start()
         self.addCleanup(patcher.stop)
 
+    @patch("app.services.ui.conversation_deletion_service.require_owned_thread")
     @patch("app.services.ui.conversation_deletion_service.is_protected_thread", return_value=False)
     @patch("app.services.ui.conversation_deletion_service.conversation_registry")
-    def test_checkpointer_failure_does_not_remove_registry(self, mock_registry, _protected):
+    def test_checkpointer_failure_does_not_remove_registry(self, mock_registry, _protected, _owned):
         mock_registry._get_conversation_item.return_value = {"thread_id": "t-1"}
         mock_registry.chat_agent.delete_thread.side_effect = _client_error()
 
@@ -339,9 +346,12 @@ class DeleteFailureTests(unittest.TestCase):
 
         mock_registry.conversations_table.delete_item.assert_not_called()
 
+    @patch(
+        "app.services.ui.conversation_deletion_service.require_owned_thread",
+        side_effect=ThreadAccessDenied("Conversation access denied."),
+    )
     @patch("app.services.ui.conversation_deletion_service.conversation_registry")
-    def test_unknown_registry_thread_is_not_found(self, mock_registry):
-        mock_registry._get_conversation_item.return_value = None
+    def test_unknown_registry_thread_is_not_found(self, mock_registry, _owned):
         with self.assertRaises(ConversationNotFound):
             delete_owned_conversation("missing")
         mock_registry.chat_agent.delete_thread.assert_not_called()

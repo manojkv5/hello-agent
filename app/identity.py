@@ -27,6 +27,16 @@ def use_user(user: dict):
         current_user.reset(token)
 
 
+@contextmanager
+def use_thread(thread_id: str | None):
+    """Set the employee conversation thread id from trusted request context."""
+    token = current_thread_id.set(thread_id)
+    try:
+        yield thread_id
+    finally:
+        current_thread_id.reset(token)
+
+
 def get_current_thread_id() -> str | None:
     return current_thread_id.get()
 

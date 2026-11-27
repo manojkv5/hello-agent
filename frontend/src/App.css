@@ -348,6 +348,105 @@
   font-style: italic;
 }
 
+.mode-toggle {
+  display: flex;
+  gap: 0.35rem;
+  margin-top: 0.65rem;
+}
+
+.mode-btn {
+  font: inherit;
+  font-size: 0.85rem;
+  padding: 0.35rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text-h);
+  cursor: pointer;
+}
+
+.mode-btn.active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: white;
+}
+
+.voice-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.75rem 0;
+}
+
+.voice-status {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.9rem;
+}
+
+.voice-status-dot {
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 50%;
+  background: #94a3b8;
+}
+
+.voice-status[data-status='listening'] .voice-status-dot,
+.voice-status[data-status='speaking'] .voice-status-dot {
+  background: #16a34a;
+}
+
+.voice-status[data-status='thinking'] .voice-status-dot,
+.voice-status[data-status='connecting'] .voice-status-dot {
+  background: #d97706;
+}
+
+.voice-status[data-status='error'] .voice-status-dot {
+  background: #dc2626;
+}
+
+.voice-heard,
+.voice-error {
+  margin: 0;
+  font-size: 0.85rem;
+}
+
+.voice-error {
+  color: #b45309;
+}
+
+.voice-actions {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.voice-start,
+.voice-stop {
+  font: inherit;
+  padding: 0.55rem 0.9rem;
+  border: 0;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.voice-start {
+  background: #2563eb;
+  color: white;
+}
+
+.voice-stop {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text-h);
+}
+
+.voice-start:disabled,
+.voice-stop:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .chat-form {
   display: flex;
   gap: 0.5rem;
