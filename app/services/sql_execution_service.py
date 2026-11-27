@@ -1,0 +1,141 @@
+"""Execute only rewritten, parameterized SELECT statements."""
+
+from __future__ import annotations
+
+import logging
+import os
+
+from app.db import connect
+from app.security.auth_logging import log_auth_event
+from app.security.sql_errors import SqlAccessDenied, SqlValidationError
+from app.security.sql_rewriter import MAX_ROWS
+from app.security.sql_validator import validate_select
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_TIMEOUT_MS = 3000
+_SENSITIVE_COLUMNS = frozenset({"ssn"})
+
+
+def _timeout_ms() -> int:
+    raw = os.getenv("SQL_QUERY_TIMEOUT_MS", str(DEFAULT_TIMEOUT_MS))
+    try:
+        return max(100, int(raw))
+    except (TypeError, ValueError):
+        return DEFAULT_TIMEOUT_MS
+
+
+def _connect():
+    readonly_user = os.getenv("DB_READONLY_USER", "").strip()
+    if not readonly_user:
+        return connect()
+    from app.db import load_connection_settings
+
+    settings = load_connection_settings()
+    settings["user"] = readonly_user
+    password = os.getenv("DB_READONLY_PASSWORD")
+    if password:
+        settings["password"] = password
+    return connect(settings)
+
+
+def execute_authorized_sql(
+    sql: str,
+    params: tuple,
+    *,
+    user_id: str,
+    role: str,
+    max_rows: int = MAX_ROWS,
+) -> dict:
+    """Run validated SQL with a trusted user_id bind parameter. Does not log row values."""
+    if not str(user_id or "").strip():
+        raise SqlAccessDenied("Access denied.")
+    if not isinstance(params, tuple) or "%s" not in (sql or ""):
+        raise SqlAccessDenied("Access denied.")
+    try:
+        validate_select(sql.replace("%s", "'x'"))
+    except SqlValidationError as exc:
+        raise SqlAccessDenied("Access denied.") from exc
+
+    timeout_ms = _timeout_ms()
+    limit = max(1, int(max_rows))
+    columns: list[str] = []
+    rows: list[dict] = []
+    try:
+        connection = _connect()
+    except Exception as exc:
+        log_auth_event(
+            "SQL_EXECUTE_DENIED",
+            logging.ERROR,
+            user_id=user_id,
+            role=role,
+            error_category=exc.__class__.__name__,
+            decision="DENY",
+        )
+        raise SqlAccessDenied("Access denied.") from exc
+    try:
+        with connection:
+            with connection.cursor() as cursor:
+                cursor.execute(f"SET LOCAL statement_timeout = {int(timeout_ms)}")
+                try:
+                    cursor.execute("SET LOCAL default_transaction_read_only = on")
+                except Exception:
+                    pass
+                cursor.execute(sql, params)
+                description = cursor.description or []
+                columns = [str(item.name) for item in description]
+                fetched = cursor.fetchmany(limit)
+                for raw in fetched:
+                    rows.append(dict(zip(columns, raw)))
+    except SqlAccessDenied:
+        raise
+    except Exception as exc:
+        log_auth_event(
+            "SQL_EXECUTE_DENIED",
+            logging.ERROR,
+            user_id=user_id,
+            role=role,
+            error_category=exc.__class__.__name__,
+            decision="DENY",
+        )
+        raise SqlAccessDenied("Access denied.") from exc
+    finally:
+        try:
+            connection.close()
+        except Exception:
+            pass
+
+    log_auth_event(
+        "SQL_EXECUTED",
+        user_id=user_id,
+        role=role,
+        columns=",".join(columns) or "-",
+        row_count=len(rows),
+        decision="ALLOW",
+    )
+    logger.info(
+        "sql executed user_id=%s role=%s columns=%s row_count=%s",
+        user_id,
+        role,
+        ",".join(columns),
+        len(rows),
+    )
+    return {"columns": columns, "rows": _public_rows(rows, columns)}
+
+
+def _public_rows(rows: list[dict], columns: list[str]) -> list[dict]:
+    """Return JSON-safe rows. Callers must not log this structure."""
+    public = []
+    for row in rows:
+        item = {}
+        for column in columns:
+            key = str(column)
+            value = row.get(key)
+            if key.casefold() in _SENSITIVE_COLUMNS:
+                item[key] = value
+            elif hasattr(value, "isoformat"):
+                item[key] = value.isoformat()
+            else:
+                item[key] = value
+        public.append(item)
+    return public

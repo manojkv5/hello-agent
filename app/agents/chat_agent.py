@@ -38,6 +38,7 @@ from app.persistence.conversation_transcript import (
     prior_visible_langchain_messages,
 )
 from app.tools.math_tools import add, multiply
+from app.tools.sql_tool import query_user_profile
 
 load_dotenv()
 
@@ -47,7 +48,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 MATH_SERVER_PATH = PROJECT_ROOT / "mcp_server" / "math_server.py"
 
 _llm = ChatOpenAI(model="gpt-4.1-mini")
-_LOCAL_TOOLS = [multiply, add]
+_LOCAL_TOOLS = [multiply, add, query_user_profile]
 _checkpointer = DynamoDBSaver(
     table_name="hello-agent-checkpoints",
     region_name="us-east-1",
@@ -58,12 +59,14 @@ _graphs: dict[tuple[bool, frozenset[tuple[str, str]]], object] = {}
 _graphs_lock = threading.Lock()
 _TOOL_HINT = SystemMessage(
     content=(
-        "You have tools add, multiply, subtract, and divide. "
+        "You have tools add, multiply, subtract, divide, and query_user_profile. "
         "Use add and multiply for arithmetic. "
         "Use the MCP subtract tool for subtraction. "
         "Use the MCP divide tool for division. "
         "Do not compute subtract or divide yourself and do not use multiply to "
         "approximate division. "
+        "Use query_user_profile for the signed-in user's account profile in the "
+        "database. Do not pass a user id or role to that tool. "
         "Document and insurance questions are handled by a separate agent; "
         "do not invent coverage limits or other policy values."
     )

@@ -18,6 +18,7 @@ class AgentToolIntegrationTests(unittest.TestCase):
         self.assertIn("multiply", hint)
         self.assertIn("subtract", hint)
         self.assertIn("divide", hint)
+        self.assertIn("query_user_profile", hint)
         self.assertNotIn("search_knowledge_base", hint)
 
 

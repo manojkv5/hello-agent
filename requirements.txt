@@ -1,1 +1,2 @@
 sentence-transformers>=6.3.0
+sqlglot>=26.0.0
