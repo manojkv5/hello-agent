@@ -6,15 +6,23 @@ import logging
 import os
 
 from app.db import connect
+from app.observability.sql_trace import (
+    log_execution_outcome,
+    log_not_executed,
+    log_sql_sent_to_database,
+)
 from app.security.auth_logging import log_auth_event
-from app.security.sql_errors import SqlAccessDenied, SqlValidationError
+from app.security.sql_errors import (
+    SqlAccessDenied,
+    SqlExecutionError,
+    SqlValidationError,
+)
 from app.security.sql_rewriter import MAX_ROWS
 from app.security.sql_validator import validate_select
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT_MS = 3000
-_SENSITIVE_COLUMNS = frozenset({"ssn"})
 
 
 def _timeout_ms() -> int:
@@ -49,13 +57,33 @@ def execute_authorized_sql(
 ) -> dict:
     """Run validated SQL with a trusted user_id bind parameter. Does not log row values."""
     if not str(user_id or "").strip():
+        log_not_executed(
+            error_category="SqlAccessDenied",
+            reason="missing_trusted_identity",
+        )
         raise SqlAccessDenied("Access denied.")
     if not isinstance(params, tuple) or "%s" not in (sql or ""):
+        log_not_executed(
+            error_category="SqlAccessDenied",
+            reason="missing_parameter_placeholder",
+        )
         raise SqlAccessDenied("Access denied.")
     try:
         validate_select(sql.replace("%s", "'x'"))
-    except SqlValidationError as exc:
-        raise SqlAccessDenied("Access denied.") from exc
+    except SqlValidationError:
+        log_auth_event(
+            "SQL_VALIDATION_DENIED",
+            logging.WARNING,
+            user_id=user_id,
+            role=role,
+            reason="rewritten_sql_invalid",
+            decision="DENY",
+        )
+        log_not_executed(
+            error_category="SqlValidationError",
+            reason="rewritten_sql_invalid",
+        )
+        raise
 
     timeout_ms = _timeout_ms()
     limit = max(1, int(max_rows))
@@ -72,7 +100,12 @@ def execute_authorized_sql(
             error_category=exc.__class__.__name__,
             decision="DENY",
         )
-        raise SqlAccessDenied("Access denied.") from exc
+        log_not_executed(
+            error_category=exc.__class__.__name__,
+            reason="database_connect_failed",
+            outcome="FAILED",
+        )
+        raise SqlExecutionError("Access denied.") from exc
     try:
         with connection:
             with connection.cursor() as cursor:
@@ -81,6 +114,7 @@ def execute_authorized_sql(
                     cursor.execute("SET LOCAL default_transaction_read_only = on")
                 except Exception:
                     pass
+                log_sql_sent_to_database(sql, params)
                 cursor.execute(sql, params)
                 description = cursor.description or []
                 columns = [str(item.name) for item in description]
@@ -88,6 +122,10 @@ def execute_authorized_sql(
                 for raw in fetched:
                     rows.append(dict(zip(columns, raw)))
     except SqlAccessDenied:
+        raise
+    except SqlValidationError:
+        raise
+    except SqlExecutionError:
         raise
     except Exception as exc:
         log_auth_event(
@@ -98,7 +136,12 @@ def execute_authorized_sql(
             error_category=exc.__class__.__name__,
             decision="DENY",
         )
-        raise SqlAccessDenied("Access denied.") from exc
+        log_execution_outcome(
+            "FAILED",
+            error_category=exc.__class__.__name__,
+            reason="database_execute_failed",
+        )
+        raise SqlExecutionError("Access denied.") from exc
     finally:
         try:
             connection.close()
@@ -113,6 +156,7 @@ def execute_authorized_sql(
         row_count=len(rows),
         decision="ALLOW",
     )
+    log_execution_outcome("SUCCESS", row_count=len(rows))
     logger.info(
         "sql executed user_id=%s role=%s columns=%s row_count=%s",
         user_id,
@@ -123,6 +167,12 @@ def execute_authorized_sql(
     return {"columns": columns, "rows": _public_rows(rows, columns)}
 
 
+def _json_value(value):
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return value
+
+
 def _public_rows(rows: list[dict], columns: list[str]) -> list[dict]:
     """Return JSON-safe rows. Callers must not log this structure."""
     public = []
@@ -130,12 +180,6 @@ def _public_rows(rows: list[dict], columns: list[str]) -> list[dict]:
         item = {}
         for column in columns:
             key = str(column)
-            value = row.get(key)
-            if key.casefold() in _SENSITIVE_COLUMNS:
-                item[key] = value
-            elif hasattr(value, "isoformat"):
-                item[key] = value.isoformat()
-            else:
-                item[key] = value
+            item[key] = _json_value(row.get(key))
         public.append(item)
     return public

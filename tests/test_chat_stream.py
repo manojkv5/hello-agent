@@ -98,6 +98,117 @@ class ChatAgentStreamTests(unittest.IsolatedAsyncioTestCase):
             chunks = [text async for text in chat_agent.stream_ask("Hi", THREAD)]
         self.assertEqual(chunks, ["Hello ", "there."])
 
+    async def test_stream_ask_drops_sql_emitted_before_profile_tool_call(self):
+        profile = (
+            "Account profile:\n"
+            "- user_id: mary\n"
+            "- email: mary@example.com\n"
+            "- ssn: returned-for-approver\n"
+        )
+
+        class Graph:
+            async def astream(self, payload, config, stream_mode="messages"):
+                yield (
+                    AIMessageChunk(content="```sql\n"),
+                    {"langgraph_node": "chatbot"},
+                )
+                yield (
+                    AIMessageChunk(
+                        content="SELECT user_id, email, ssn FROM public.users"
+                    ),
+                    {"langgraph_node": "chatbot"},
+                )
+                yield (
+                    AIMessageChunk(
+                        content="",
+                        tool_call_chunks=[
+                            {
+                                "name": "query_user_profile",
+                                "args": '{"question":"show my profile data"}',
+                                "id": "call-1",
+                                "index": 0,
+                            }
+                        ],
+                    ),
+                    {"langgraph_node": "chatbot"},
+                )
+                yield (
+                    AIMessage(content=profile),
+                    {"langgraph_node": "chatbot"},
+                )
+
+            def get_state(self, config):
+                return SimpleNamespace(
+                    values={"messages": [AIMessage(content=profile)]}
+                )
+
+        with patch.object(chat_agent, "require_owned_thread"), patch.object(
+            chat_agent, "resolve_permission_profile", return_value=empty_profile()
+        ), patch.object(chat_agent, "_require_graph", return_value=Graph()), patch.object(
+            chat_agent, "append_turn"
+        ) as mock_append:
+            chunks = [
+                text
+                async for text in chat_agent.stream_ask(
+                    "show my profile data", THREAD
+                )
+            ]
+        visible = "".join(chunks)
+        self.assertIn("Account profile:", visible)
+        self.assertIn("ssn: returned-for-approver", visible)
+        self.assertNotIn("SELECT", visible)
+        self.assertNotIn("```", visible)
+        self.assertNotIn("public.users", visible)
+        mock_append.assert_called_once()
+        self.assertNotIn("SELECT", mock_append.call_args.args[2])
+
+    async def test_stream_ask_john_profile_has_no_ssn_or_sql(self):
+        profile = (
+            "Account profile:\n"
+            "- user_id: john\n"
+            "- email: john@example.com\n"
+        )
+
+        class Graph:
+            async def astream(self, payload, config, stream_mode="messages"):
+                yield AIMessageChunk(
+                    content="SELECT ssn FROM public.users WHERE user_id = %s"
+                ), {}
+                yield AIMessageChunk(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "query_user_profile",
+                            "args": {"question": "show my profile data"},
+                            "id": "call-1",
+                        }
+                    ],
+                ), {}
+                yield AIMessage(content=profile), {}
+
+            def get_state(self, config):
+                return SimpleNamespace(
+                    values={"messages": [AIMessage(content=profile)]}
+                )
+
+        with patch.object(chat_agent, "require_owned_thread"), patch.object(
+            chat_agent, "resolve_permission_profile", return_value=empty_profile()
+        ), patch.object(chat_agent, "_require_graph", return_value=Graph()), patch.object(
+            chat_agent, "append_turn"
+        ):
+            visible = "".join(
+                [
+                    text
+                    async for text in chat_agent.stream_ask(
+                        "show my profile data", THREAD
+                    )
+                ]
+            )
+        self.assertIn("user_id: john", visible)
+        self.assertNotIn("ssn", visible.casefold())
+        self.assertNotIn("SELECT", visible)
+        self.assertNotIn("%s", visible)
+
 
 class StreamChatTurnTests(unittest.IsolatedAsyncioTestCase):
     async def test_preserves_thread_id_on_tokens_and_complete(self):

@@ -7,23 +7,13 @@ import logging
 import sqlglot
 from sqlglot import exp
 
-from app.security.sql_errors import SqlValidationError
+from app.security.schema_catalog import APPROVED_SCHEMA, APPROVED_TABLES, columns_for
+from app.security.sql_errors import SqlAccessDenied, SqlValidationError
 
 logger = logging.getLogger(__name__)
 
 DIALECT = "postgres"
-APPROVED_SCHEMA = "public"
-APPROVED_TABLE = "users"
-APPROVED_COLUMNS = (
-    "user_id",
-    "email",
-    "full_name",
-    "role",
-    "is_active",
-    "created_at",
-    "ssn",
-)
-APPROVED_COLUMN_SET = frozenset(APPROVED_COLUMNS)
+APPROVED_TABLE = APPROVED_TABLES[0]
 
 def _exp_types(*names: str) -> tuple:
     found = []
@@ -154,15 +144,20 @@ def parse_sql(sql: str) -> exp.Expression:
     return statements[0]
 
 
-def validate_select(sql: str) -> exp.Select:
-    """Parse and accept exactly one SELECT from public.users. Never executes SQL."""
+def validate_select(
+    sql: str,
+    *,
+    schema: dict[str, tuple[str, ...]] | None = None,
+) -> exp.Select:
+    """Parse and accept exactly one SELECT from an approved table. Never executes SQL."""
     tree = parse_sql(sql)
     if not isinstance(tree, exp.Select):
         raise SqlValidationError("This query is not allowed.")
     _reject_unsafe_nodes(tree)
     _reject_unapproved_tables(tree)
-    _reject_unknown_columns(tree)
+    _reject_unknown_columns(tree, schema)
     _reject_unsafe_functions(tree)
+    _reject_user_id_uuid_casts(tree)
     if tree.find(exp.With) or tree.find(exp.Subquery) or tree.args.get("with") or tree.args.get("with_"):
         raise SqlValidationError("This query is not allowed.")
     if tree.args.get("from_") is None and tree.args.get("from") is None:
@@ -193,15 +188,20 @@ def is_star(expression: exp.Expression) -> bool:
     return False
 
 
-def referenced_columns(node: exp.Expression | None) -> set[str]:
+def referenced_columns(
+    node: exp.Expression | None,
+    *,
+    table_columns: tuple[str, ...] | None = None,
+) -> set[str]:
     found: set[str] = set()
     if node is None:
         return found
+    star_columns = table_columns or ()
     if is_star(node) or node.find(exp.Star):
-        found.update(APPROVED_COLUMNS)
+        found.update(star_columns)
     for column in node.find_all(exp.Column):
         if is_star(column):
-            found.update(APPROVED_COLUMNS)
+            found.update(star_columns)
             continue
         name = str(column.name or "").strip().casefold()
         if name:
@@ -227,12 +227,23 @@ def _reject_unapproved_tables(tree: exp.Expression) -> None:
             raise SqlValidationError("This query is not allowed.")
 
 
-def _reject_unknown_columns(tree: exp.Expression) -> None:
+def _reject_unknown_columns(
+    tree: exp.Expression,
+    schema: dict[str, tuple[str, ...]] | None,
+) -> None:
+    try:
+        allowed = set()
+        for table in APPROVED_TABLES:
+            allowed.update(columns_for(table, schema))
+    except SqlAccessDenied as exc:
+        raise SqlValidationError("This query is not allowed.") from exc
+    if not allowed:
+        raise SqlValidationError("This query is not allowed.")
     for column in tree.find_all(exp.Column):
         if is_star(column):
             continue
         name = str(column.name or "").strip().casefold()
-        if name and name not in APPROVED_COLUMN_SET:
+        if name and name not in allowed:
             raise SqlValidationError("This query is not allowed.")
 
 
@@ -251,3 +262,21 @@ def _reject_unsafe_functions(tree: exp.Expression) -> None:
             continue
         if name in _FORBIDDEN_FUNCTIONS or name not in _ALLOWED_FUNCTIONS:
             raise SqlValidationError("This query is not allowed.")
+
+
+def _is_uuid_type(dtype) -> bool:
+    if dtype is None:
+        return False
+    this = getattr(dtype, "this", dtype)
+    text = str(getattr(this, "name", None) or this or "").casefold()
+    return "uuid" in text
+
+
+def _reject_user_id_uuid_casts(tree: exp.Expression) -> None:
+    """user_id is VARCHAR. Identity must not be recast to UUID."""
+    for cast in tree.find_all(exp.Cast):
+        if not _is_uuid_type(cast.args.get("to")):
+            continue
+        for column in cast.find_all(exp.Column):
+            if str(column.name or "").strip().casefold() == "user_id":
+                raise SqlValidationError("This query is not allowed.")

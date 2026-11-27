@@ -16,5 +16,9 @@ class SqlAccessDenied(SqlSecurityError):
     """Policy or row-level rules forbid this query."""
 
 
+class SqlExecutionError(SqlSecurityError):
+    """Validated SQL could not be executed. Fail closed."""
+
+
 class PolicyStoreUnavailable(SqlSecurityError):
     """security_policies could not be read. Fail closed."""

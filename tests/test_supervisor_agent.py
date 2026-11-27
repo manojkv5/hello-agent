@@ -100,6 +100,45 @@ class SupervisorClassifyTests(unittest.TestCase):
         self.assertEqual(result, supervisor_agent.RAG)
         router.ainvoke.assert_not_awaited()
 
+    def test_classify_account_profile_routes_to_chat_without_llm(self):
+        router = MagicMock()
+        router.ainvoke = AsyncMock()
+        cases = (
+            "Show me my profile",
+            "Show me my SSN",
+            "What is my email?",
+            "Show my account details",
+            "What is my role?",
+            "What information do you have about my account?",
+            "show me my profile data",
+        )
+        with patch.object(supervisor_agent, "_router", router):
+            for question in cases:
+                with self.subTest(question=question):
+                    result = asyncio.run(supervisor_agent.classify(question, "thread-1"))
+                    self.assertEqual(result, supervisor_agent.CHAT)
+        router.ainvoke.assert_not_awaited()
+
+    def test_classify_insurance_and_mixed_profile_wording_routes_to_rag(self):
+        router = MagicMock()
+        router.ainvoke = AsyncMock()
+        cases = (
+            "Show me my insurance policy",
+            "What is my auto premium?",
+            "Show me my account details from the insurance proposal",
+        )
+        with patch.object(supervisor_agent, "_router", router):
+            for question in cases:
+                with self.subTest(question=question):
+                    result = asyncio.run(supervisor_agent.classify(question, "thread-1"))
+                    self.assertEqual(result, supervisor_agent.RAG)
+        router.ainvoke.assert_not_awaited()
+
+    def test_supervisor_does_not_own_query_user_profile(self):
+        source = Path(supervisor_agent.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("query_user_profile", source)
+        self.assertIn("application account profile", supervisor_agent._ROUTE_HINT.content)
+
     def test_invalid_routing_result_raises(self):
         router = MagicMock()
         router.ainvoke = AsyncMock(return_value=None)

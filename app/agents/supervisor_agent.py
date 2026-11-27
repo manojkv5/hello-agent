@@ -9,6 +9,7 @@ from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 
 from app.agents import chat_agent, purchase_order_agent, rag_agent
+from app.agents.account_profile_question import is_account_profile_question
 from app.agents.document_question import is_document_question
 from app.observability.chat_metrics import elapsed_ms, record_llm_call
 from app.persistence.conversation_transcript import recent_visible_text
@@ -27,10 +28,15 @@ _ROUTE_HINT = SystemMessage(
         "You do not answer the user, create purchase orders, approve orders, "
         "or invent PO numbers.\n"
         "Choose rag for uploaded documents, knowledge-base searches, insurance "
-        "quotes and policies, coverage limits, deductibles, premiums, and any "
-        "question that needs evidence from indexed documents.\n"
-        "Choose chat for general questions, math, MCP math tools, and ordinary "
-        "conversation that does not need document evidence.\n"
+        "quotes, insurance policies, proposals, coverage limits, deductibles, "
+        "premiums, and questions that need evidence from indexed files. "
+        "Do not choose rag for the signed-in user's application account "
+        "profile in public.users.\n"
+        "Choose chat for the signed-in user's application account profile "
+        "(name, email, role, account status, and other public.users fields), "
+        "general questions, math, MCP math tools, and ordinary conversation "
+        "that does not need document evidence. Routing to chat does not grant "
+        "access to restricted columns; Chat tools enforce that separately.\n"
         "Choose purchase_order only to look up an existing purchase order "
         "(for example PO-1001, amount, status, approval path) or to create "
         "or submit a new purchase order. Do not choose purchase_order merely "
@@ -103,6 +109,8 @@ async def classify(question: str, thread_id: str | None = None) -> str:
     """Return chat, rag, or purchase_order using async structured output."""
     if is_document_question(question or ""):
         return RAG
+    if is_account_profile_question(question or ""):
+        return CHAT
     router = _require_router()
     started = time.perf_counter()
     content = question or ""

@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 from dotenv import load_dotenv
-from langchain_core.messages import AIMessage, SystemMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_openai import ChatOpenAI
@@ -37,6 +37,7 @@ from app.persistence.conversation_transcript import (
     append_turn,
     prior_visible_langchain_messages,
 )
+from app.services.profile_result_formatter import strip_sql_from_user_text
 from app.tools.math_tools import add, multiply
 from app.tools.sql_tool import query_user_profile
 
@@ -67,6 +68,23 @@ _TOOL_HINT = SystemMessage(
         "approximate division. "
         "Use query_user_profile for the signed-in user's account profile in the "
         "database. Do not pass a user id or role to that tool. "
+        "For a broad or complete profile request (for example: show my profile, "
+        "show my profile data, display my complete profile, what information do "
+        "you have about me), pass that request through to query_user_profile. "
+        "Do not narrow it to a single field. "
+        "For a specific field request (for example: what is my email?), pass "
+        "that specific question through. "
+        "When query_user_profile succeeds, present every returned column and "
+        "value in a clean readable format, including sensitive fields the tool "
+        "actually returned. Do not hide a returned field because you believe "
+        "it is restricted. Column permissions are enforced inside the tool. "
+        "Never include SQL statements, SELECT queries, database queries, SQL "
+        "parameters, table DDL, or internal execution details in the user-facing "
+        "answer, including inside code blocks. "
+        "Do not expose SSN or other restricted fields unless the tool actually "
+        "returned them. Do not invent extra profile fields. "
+        "When query_user_profile fails or is denied, say the profile could not "
+        "be retrieved. Do not fabricate name, email, role, SSN, or other values. "
         "Document and insurance questions are handled by a separate agent; "
         "do not invent coverage limits or other policy values."
     )
@@ -198,6 +216,9 @@ def _build_graph(tools: list, profile: PermissionProfile):
 
     async def chatbot(state: MessagesState, config: RunnableConfig) -> dict:
         started = time.perf_counter()
+        profile_reply = _reply_from_profile_tool(state.get("messages") or [])
+        if profile_reply is not None:
+            return {"messages": [AIMessage(content=profile_reply)]}
         thread_id = config.get("configurable", {}).get("thread_id")
         extra = prior_visible_langchain_messages(
             thread_id,
@@ -316,7 +337,20 @@ def append_visible_turn(thread_id: str, question: str, answer: str) -> None:
         print(f"chat visible-turn update skipped: {exc.__class__.__name__}")
 
 
-def _visible_assistant_text(message) -> str:
+def _reply_from_profile_tool(messages) -> str | None:
+    """Use the authorized profile tool text as the final answer; skip a second LLM pass."""
+    last = (messages or [None])[-1]
+    if last is None:
+        return None
+    if getattr(last, "type", "") != "tool":
+        return None
+    if getattr(last, "name", "") != "query_user_profile":
+        return None
+    text = _raw_message_text(last).strip()
+    return text or None
+
+
+def _raw_visible_assistant_text(message) -> str:
     kind = getattr(message, "type", "")
     if kind in {"human", "tool", "system"}:
         return ""
@@ -325,6 +359,84 @@ def _visible_assistant_text(message) -> str:
     ):
         return ""
     return _raw_message_text(message)
+
+
+def _visible_assistant_text(message) -> str:
+    return strip_sql_from_user_text(_raw_visible_assistant_text(message))
+
+
+def _has_tool_intent(message) -> bool:
+    return bool(
+        getattr(message, "tool_calls", None)
+        or getattr(message, "tool_call_chunks", None)
+    )
+
+
+def _is_complete_ai_message(message) -> bool:
+    return (
+        getattr(message, "type", "") == "ai"
+        and not isinstance(message, AIMessageChunk)
+        and not _has_tool_intent(message)
+    )
+
+
+class _VisibleTokenGate:
+    """Hold streamed tokens until a generation is finished.
+
+    The first Chat LLM often emits SQL as content chunks *before* tool_call
+    chunks. Those must not be sent to the UI. A later complete AIMessage
+    (the profile tool result) is a new generation and is shown.
+    """
+
+    def __init__(self):
+        self._key = None
+        self._parts: list[str] = []
+        self._dropped = False
+
+    def _flush(self) -> list[str]:
+        parts = self._parts
+        dropped = self._dropped
+        self._key = None
+        self._parts = []
+        self._dropped = False
+        if dropped or not parts:
+            return []
+        joined = "".join(parts)
+        cleaned = strip_sql_from_user_text(joined)
+        if not cleaned:
+            return []
+        if cleaned == joined:
+            return list(parts)
+        return [cleaned]
+
+    def push(self, message) -> list[str]:
+        new_key = getattr(message, "id", None)
+        emitted: list[str] = []
+        switched = _is_complete_ai_message(message) or (
+            self._key is not None
+            and new_key is not None
+            and new_key != self._key
+        )
+        if switched:
+            emitted.extend(self._flush())
+        if self._key is None:
+            self._key = new_key if new_key is not None else object()
+        if _has_tool_intent(message):
+            self._dropped = True
+            self._parts = []
+            return emitted
+        text = _raw_visible_assistant_text(message)
+        if not text:
+            return emitted
+        if self._dropped:
+            self._dropped = False
+            self._parts = []
+            self._key = new_key if new_key is not None else object()
+        self._parts.append(text)
+        return emitted
+
+    def finish(self) -> list[str]:
+        return self._flush()
 
 
 def _unpack_messages_chunk(item):
@@ -391,13 +503,17 @@ async def stream_ask(question: str, thread_id: str):
         prior_count = (
             len(snapshot.values.get("messages", [])) if snapshot.values else 0
         )
+        gate = _VisibleTokenGate()
         async for item in graph.astream(
             {"messages": [{"role": "user", "content": question}]},
             config,
             stream_mode="messages",
         ):
             message, _metadata = _unpack_messages_chunk(item)
-            text = _visible_assistant_text(message)
+            for text in gate.push(message):
+                if text:
+                    yield text
+        for text in gate.finish():
             if text:
                 yield text
         values = graph.get_state(config).values or {}
@@ -420,7 +536,9 @@ def _persist_turn(
     messages = values.get("messages") or []
     if prior_count is not None:
         _print_trace(messages[prior_count:])  # TRACE ONLY
-    answer = _message_text(messages[-1]) if messages else ""
+    answer = strip_sql_from_user_text(
+        _message_text(messages[-1]) if messages else ""
+    )
     append_turn(thread_id, question, answer, source="chat")
     return {"answer": answer, "cache_hit": False}
 

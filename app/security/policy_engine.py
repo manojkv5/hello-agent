@@ -77,6 +77,17 @@ def protected_resources(action: str = "read", policies: list[dict] | None = None
     return found
 
 
+def evaluate(
+    role: str,
+    resource: str,
+    action: str = "read",
+    *,
+    policies: list[dict] | None = None,
+) -> str:
+    """Generic policy decision. Does not hardcode roles or column names."""
+    return evaluate_policy(role, resource, action, policies=policies)
+
+
 def evaluate_policy(
     role: str,
     resource: str,

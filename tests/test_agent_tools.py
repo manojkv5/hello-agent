@@ -20,6 +20,17 @@ class AgentToolIntegrationTests(unittest.TestCase):
         self.assertIn("divide", hint)
         self.assertIn("query_user_profile", hint)
         self.assertNotIn("search_knowledge_base", hint)
+        self.assertIn("Never include SQL", hint)
+        self.assertIn("Do not narrow it to a single field", hint)
+
+    def test_supervisor_hint_sends_account_profile_to_chat_not_rag(self):
+        from app.agents import supervisor_agent
+
+        hint = supervisor_agent._ROUTE_HINT.content.casefold()
+        self.assertIn("application account profile", hint)
+        self.assertIn("public.users", hint)
+        self.assertIn("choose chat", hint)
+        self.assertIn("do not choose rag for the signed-in user's application account", hint)
 
 
 if __name__ == "__main__":
